@@ -642,11 +642,13 @@ describe('file ops', () => {
 
   test('restoreTrashEntries says where each one went (for a targeted reindex)', async () => {
     const v = await vault()
-    const { writeFileSync, mkdirSync } = await import('node:fs')
+    const { writeFileSync, mkdirSync, statSync, utimesSync } = await import('node:fs')
     const paths = v.ensureVault(v.vaultPaths())
     mkdirSync(join(dir, 'proj'), { recursive: true })
     writeFileSync(join(dir, 'proj', 'a.md'), '# A\n')
     writeFileSync(join(dir, 'b.md'), '# B\n')
+    const old = new Date(2000, 0, 1)
+    utimesSync(join(dir, 'b.md'), old, old)
     const e1 = v.trashPath('proj', paths)
     const e2 = v.trashPath('b.md', paths)
     const done = v.restoreTrashEntries([e1.id, e2.id], paths)
@@ -654,6 +656,9 @@ describe('file ops', () => {
       ['b.md', 'vault', false],
       ['proj', 'vault', true]
     ])
+    // A restore is a deliberate new version: its mtime moves, so sync doesn't
+    // read it as the stale copy it remembered deleting.
+    expect(statSync(join(dir, 'b.md')).mtimeMs).toBeGreaterThan(old.getTime())
     expect(v.restoreTrash('all', paths)).toEqual([])
   })
 

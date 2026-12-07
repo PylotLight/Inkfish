@@ -93,6 +93,47 @@ describe('notes', () => {
     const theirs = `${head}## 09:10\n\ncoffee\n\n## 11:30\n\nstandup\n`
     expect(mergeDaily(ours, theirs)).toBe(`${head}## 09:10\n\ncoffee\n\n## 11:30\n\nstandup\n\n## 13:00\n\nlunch\n`)
   })
+  test('daily merge with a base does not resurrect an edited entry', () => {
+    const head = '# 2026-10-08\n\n'
+    const base = `${head}- milk\n- eggs\n`
+    const ours = `${head}- oat milk\n- eggs\n`
+    const theirs = `${head}- milk\n- eggs\n`
+    const out = mergeDaily(ours, theirs, base)
+    expect(out).toContain('- oat milk')
+    expect(out).toContain('- eggs')
+    expect(out).not.toContain('- milk\n')
+  })
+  test('a frontmatter list item deleted on one side stays deleted', () => {
+    const base = `${fm(['a', 'b'])}body\n`
+    const ours = `${fm(['a', 'b'])}body\n`
+    const theirs = `${fm(['a'])}body\n`
+    expect(mergeNote(base, ours, theirs).text).toBe(`${fm(['a'])}body\n`)
+  })
+  test('missing base keeps the shared body once and marks only the differing lines', () => {
+    const w = resolveMerge(
+      { op: 'merge', path: 'a.md', kind: 'note', local: 'phone', remote: 'mac', base: 'missing' },
+      {
+        local: '# Groceries\n\n- milk\n- eggs\n',
+        remote: '# Untitled\n\n- milk\n- eggs\n'
+      },
+      'Mac',
+      new Date(2026, 9, 8, 1, 2)
+    )
+    const text = w[0]!.text!
+    expect(text).toContain('# Groceries')
+    expect(text).toContain('# Untitled')
+    expect(text.match(/- milk/g)).toHaveLength(1)
+    expect(text.match(/- eggs/g)).toHaveLength(1)
+    expect(w[0]!.conflict).toBe(true)
+  })
+  test('missing base with a one-sided addition merges cleanly', () => {
+    const w = resolveMerge(
+      { op: 'merge', path: 'a.md', kind: 'note', local: 'phone', remote: 'mac', base: 'missing' },
+      { local: 'a\nb\n', remote: 'a\nb\nc\n' },
+      'Mac'
+    )
+    expect(w[0]).toEqual({ path: 'a.md', text: 'a\nb\nc\n' })
+  })
   test('conflict path', () => {
     expect(conflictPath('work/Idea.md', 'Pixel 8', new Date(2026, 9, 8, 9, 4))).toBe(
       'work/Idea (conflict · Pixel 8 · 2026-10-08 0904).md'
@@ -134,6 +175,14 @@ describe('plan', () => {
   })
   test('edit wins over delete', () => {
     expect(plan({}, { 'x.md': e('X2') }, { 'x.md': 'X' })).toEqual([{ op: 'pull', path: 'x.md', hash: 'X2' }])
+  })
+  test('a tombstoned deletion is not undone by an unchanged copy', () => {
+    const t = { 'x.md': { hash: 'X', mtime: 0, at: 1 } }
+    expect(plan({}, { 'x.md': e('X') }, {}, t)).toEqual([{ op: 'deleteRemote', path: 'x.md' }])
+    // An edited copy is real work and still wins.
+    expect(plan({}, { 'x.md': e('X2') }, {}, t)).toEqual([{ op: 'pull', path: 'x.md', hash: 'X2' }])
+    // Re-created here: the local file is the intent, the stale remote copy is replaced.
+    expect(plan({ 'x.md': e('Y') }, { 'x.md': e('X') }, {}, t)).toEqual([{ op: 'push', path: 'x.md', hash: 'Y' }])
   })
   test('needed hashes skip content already held locally', () => {
     const ops = plan({ 'a.png': e('H') }, { 'a.png': e('H'), 'copy.png': e('H'), 'n.md': e('N') }, {})

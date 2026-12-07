@@ -29,10 +29,16 @@ tested TypeScript (`src/shared/sync/`):
   the phone sends `x-inkfish-protocol` / `x-inkfish-min-peer` on every POST. Missing = protocol 1.
   If one side is too old the Mac answers `426 incompatible:<mac|phone>:…` and the badges say
   "update phone" / "update Mac" (the phone also checks the hello before syncing).
-- **State**: the phone keeps the per-Mac base manifest + base note texts in
-  `inkfish/.sync/<macId>/`; the Mac is stateless apart from paired keys.
+- **State**: the phone keeps the per-Mac base manifest, base note texts and deletion
+  tombstones in `inkfish/.sync/<macId>/`; the Mac is stateless apart from paired keys.
   Deletes go to trash on both sides (Mac app trash, phone `inkfish/trash/`), kept 7 days.
-  Restore from Settings › Trash on either device; the restored file syncs back to the other.
+  Restore from Settings › Trash on either device; the restored file syncs back to the other
+  (a restore gets a fresh mtime, so it reads as a deliberate new version, not a stale copy).
+- **Deletion memory (tombstones)**: once a delete has synced, the base entry is gone. The phone
+  remembers what it deleted (content hash + the Mac's mtime) for 90 days, so an unchanged copy
+  coming back from the Mac is deleted again instead of pulled in. A copy with different content
+  or mtime is an edit or an explicit restore and wins (edits beat deletes); re-creating the note
+  on the phone also clears the memory. Bounded (oldest dropped past 10k entries); Repair ignores it.
   Big-deletion guard: if a run would delete ≥10 files and ≥20% of what's synced on one side,
   the phone asks first — Keep them (copied back from the side that has them), Delete everywhere,
   or Not now (nothing changes; sync pauses and asks again). In the background it always pauses.
@@ -164,7 +170,7 @@ tiny) so merges are possible.
 A sync session:
 
 1. **Manifest exchange** — each side sends `path → hash` for vault + staging
-   (`inbox/`, `daily/`), plus tombstones for deletions since last sync.
+   (`inbox/`, `daily/`); the phone also checks its deletion memory (tombstones).
 2. **Classify** each path against `baseHash`:
    - unchanged → skip
    - changed on one side → copy that version over

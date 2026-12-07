@@ -14,7 +14,8 @@ import {
   type MacPeer,
   type Manifest,
   type SyncFs,
-  type SyncState
+  type SyncState,
+  type Tombstones
 } from './sync'
 import { syncRoots, mergeCaseDuplicates, writeAtomically } from './vault'
 
@@ -241,6 +242,8 @@ export function stateFor(macId: string): SyncState {
   return {
     loadBase: () => readJson<Base>(`${dir}base.json`, {}),
     saveBase: (b) => writeJson(`${dir}base.json`, b),
+    loadTombstones: () => readJson<Tombstones>(`${dir}tombstones.json`, {}),
+    saveTombstones: (t) => writeJson(`${dir}tombstones.json`, t),
     async getText(hash) {
       try {
         return await FileSystem.readAsStringAsync(`${texts}${hash}`, UTF8)

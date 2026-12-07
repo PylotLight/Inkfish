@@ -1,5 +1,4 @@
-import { conflictPath, mergeDaily, mergeNote } from './note'
-import { conflictText } from './diff3'
+import { conflictPath, mergeDaily, mergeNoBase, mergeNote } from './note'
 
 /**
  * Sync planning: compare the local and remote manifests against the last
@@ -16,6 +15,26 @@ export interface Entry {
 export type Manifest = Record<string, Entry>
 /** path → hash both sides agreed on at the last successful sync with this peer. */
 export type Base = Record<string, string>
+
+/**
+ * A deletion this device made, remembered after the base entry is gone: the
+ * content that was deleted and when. Without it, a stale copy left on the
+ * other side (trash restore, an editor re-saving, a device that was offline)
+ * looks like a brand-new file on the next run and is pulled back.
+ */
+export interface Tombstone {
+  /** sha256 of the deleted content. */
+  hash: string
+  /**
+   * mtime of the deleted copy on the other side (its clock). A copy that comes
+   * back with the same bytes *and* mtime is the stale one; a new mtime means
+   * something deliberately restored or touched it.
+   */
+  mtime: number
+  /** When it was deleted (epoch ms), for pruning. */
+  at: number
+}
+export type Tombstones = Record<string, Tombstone>
 
 export type MergeKind = 'note' | 'daily' | 'binary'
 
@@ -51,15 +70,32 @@ export function mergeKind(path: string): MergeKind {
   return 'binary'
 }
 
-export function plan(local: Manifest, remote: Manifest, base: Base): Op[] {
-  const paths = new Set([...Object.keys(local), ...Object.keys(remote), ...Object.keys(base)])
+export function plan(local: Manifest, remote: Manifest, base: Base, tombstones: Tombstones = {}): Op[] {
+  const paths = new Set([
+    ...Object.keys(local),
+    ...Object.keys(remote),
+    ...Object.keys(base),
+    ...Object.keys(tombstones)
+  ])
   const ops: Op[] = []
   for (const path of [...paths].sort()) {
     if (ignored(path)) continue
     const l = local[path]?.hash,
       r = remote[path]?.hash,
-      b = base[path]
+      b = base[path],
+      t = tombstones[path]
     if (l === r) continue // in sync (or gone on both)
+    // A copy of what this device deleted comes back unchanged: delete it again
+    // instead of pulling it in. Different content is a real edit (or a note
+    // re-created here) and goes through the normal rules below.
+    if (t && l === undefined && r === t.hash && (remote[path]?.mtime ?? 0) === t.mtime) {
+      ops.push({ op: 'deleteRemote', path })
+      continue
+    }
+    if (t && l !== undefined && r === t.hash) {
+      ops.push({ op: 'push', path, hash: l })
+      continue
+    }
     if (l === b) ops.push(r === undefined ? { op: 'deleteLocal', path } : { op: 'pull', path, hash: r })
     else if (r === b) ops.push(l === undefined ? { op: 'deleteRemote', path } : { op: 'push', path, hash: l! })
     // Changed on both sides from here.
@@ -69,14 +105,16 @@ export function plan(local: Manifest, remote: Manifest, base: Base): Op[] {
       ops.push({ op: 'push', path, hash: l }) // edited here, deleted there: edit wins
     else ops.push({ op: 'merge', path, kind: mergeKind(path), local: l, remote: r, base: b })
   }
-  return detectMoves(ops, base)
+  return detectMoves(ops, base, tombstones)
 }
 
 /** delete X + add Y of X's exact content on the same side → a move (no transfer). */
-function detectMoves(ops: Op[], base: Base): Op[] {
+function detectMoves(ops: Op[], base: Base, tombstones: Tombstones): Op[] {
   const out = [...ops]
   const pair = (del: 'deleteLocal' | 'deleteRemote', add: 'pull' | 'push', move: 'moveLocal' | 'moveRemote'): void => {
     for (const d of out.filter((o): o is Extract<Op, { op: typeof del }> => o.op === del)) {
+      // Never turn a remembered deletion back into a move to the same content.
+      if (tombstones[d.path]) continue
       const h = base[d.path]
       if (!h) continue
       const a = out.find((o): o is Extract<Op, { op: typeof add }> => o.op === add && o.hash === h && !(o.path in base))
@@ -123,15 +161,13 @@ export function resolveMerge(
   at: Date = new Date(),
   preferred: 'local' | 'remote' = 'local'
 ): Write[] {
-  if (op.kind === 'daily') return [{ path: op.path, text: mergeDaily(text.local, text.remote) }]
+  if (op.kind === 'daily') return [{ path: op.path, text: mergeDaily(text.local, text.remote, text.base) }]
   if (op.kind === 'note') {
     // With a base, clean hunks merge and overlapping hunks become markers. If
-    // the cached base is missing, keep both whole-file versions inline rather
-    // than inventing an empty ancestor or creating a sibling conflict copy.
+    // the cached base is missing, merge against the line LCS instead of embedding
+    // both whole files (which repeated merges would nest and grow).
     const r =
-      text.base === undefined
-        ? { clean: false, text: conflictText(text.local, text.remote) }
-        : mergeNote(text.base, text.local, text.remote)
+      text.base === undefined ? mergeNoBase(text.local, text.remote) : mergeNote(text.base, text.local, text.remote)
     return [{ path: op.path, text: r.text, ...(r.clean ? {} : { conflict: true }) }]
   }
   const loser = preferred === 'local' ? 'remote' : 'local'

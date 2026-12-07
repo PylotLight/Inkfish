@@ -6,7 +6,7 @@ export { mergeNote, mergeDaily, conflictPath, splitFrontmatter } from './note'
 export { plan, mergeKind, ignored, neededFromRemote, resolveMerge } from './plan'
 export { renameCandidates, renameScore, matchRenames, applyRenames } from './renames'
 export type { Gone, Added, RenamePair } from './renames'
-export type { Entry, Manifest, Base, Op, MergeKind, Write } from './plan'
+export type { Entry, Manifest, Base, Op, MergeKind, Write, Tombstone, Tombstones } from './plan'
 export * from './protocol'
 export {
   runSync,
@@ -17,6 +17,8 @@ export {
   SyncCancelled,
   GUARD_MIN,
   GUARD_SHARE,
+  TOMBSTONE_TTL_MS,
+  MAX_TOMBSTONES,
   PROGRESS_THROTTLE_MS,
   CHUNK_MIN,
   CHUNK_SIZE,

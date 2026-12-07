@@ -94,7 +94,7 @@ function orderedVariants(a: string[], b: string[]): [string[], string[]] {
   return compareText(a.join('\n'), b.join('\n')) <= 0 ? [a, b] : [b, a]
 }
 
-function conflictBlock(a: string[], b: string[]): string[] {
+export function conflictBlock(a: string[], b: string[]): string[] {
   const [first, second] = orderedVariants(a, b)
   return ['<<<<<<< Inkfish alternative A', ...first, '=======', ...second, '>>>>>>> Inkfish alternative B']
 }

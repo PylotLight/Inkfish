@@ -1,5 +1,5 @@
 import { utf8Decode, utf8Encode, fromBase64, toBase64 } from './bytes'
-import { plan, resolveMerge, type Base, type Manifest, type Op } from './plan'
+import { plan, resolveMerge, type Base, type Manifest, type Op, type Tombstones } from './plan'
 import { applyRenames, matchRenames, renameCandidates } from './renames'
 import { caseAdoptions, copyExists, rebaseCase, redundantCopies, renameEntries } from './paths'
 import { numberedConflictPath } from './note'
@@ -93,6 +93,12 @@ export class SyncCancelled extends Error {
 export interface SyncState {
   loadBase(): Promise<Base>
   saveBase(base: Base): Promise<void>
+  /**
+   * Deletions this device made, kept after their base entry is gone (see
+   * `Tombstone`). Optional: state written by older builds simply has none.
+   */
+  loadTombstones?(): Promise<Tombstones>
+  saveTombstones?(t: Tombstones): Promise<void>
   /** Cached text of a base version (for three-way merges of notes). */
   getText(hash: string): Promise<string | null>
   /** Optional cheap existence check, used to repair base text lost by older/interrupted syncs. */
@@ -220,6 +226,16 @@ class Progress {
 /** A sync that would delete this many files on one side, and this share of what's synced, asks first. */
 export const GUARD_MIN = 10
 export const GUARD_SHARE = 0.2
+
+/**
+ * How long a deletion is remembered once its base entry is gone. Within this
+ * window an unchanged copy coming back is treated as stale and deleted again;
+ * a changed copy is an edit and wins. Long enough for a device to be offline a
+ * while, short enough that an intentional restore eventually sticks.
+ */
+export const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000
+/** Oldest tombstones are dropped past this, so the state file stays small. */
+export const MAX_TOMBSTONES = 10_000
 
 export interface BigDelete {
   /** Files this sync would delete on this device. */
@@ -355,6 +371,8 @@ export async function runSync(opts: {
   signal?: AbortSignal
   /** Chunking thresholds (tests). Defaults: CHUNK_MIN / CHUNK_SIZE. */
   chunk?: { min: number; size: number }
+  /** How long deletions are remembered (tests). Default: TOMBSTONE_TTL_MS. */
+  tombstoneMs?: number
   /** Clock (tests). */
   clock?: () => number
 }): Promise<SyncReport> {
@@ -371,6 +389,7 @@ export async function runSync(opts: {
 
 async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progress): Promise<SyncReport> {
   const { fs, remote, state } = opts
+  const clock = opts.clock ?? Date.now
   const report: SyncReport = {
     pulled: 0,
     pushed: 0,
@@ -383,10 +402,11 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
     adopted: 0,
     cleaned: 0
   }
-  const [local, remoteMan, savedBase] = await Promise.all([
+  const [local, remoteMan, savedBase, savedTombstones] = await Promise.all([
     fs.list(opts.repair ? { fresh: true } : undefined),
     remote.manifest(),
-    state.loadBase()
+    state.loadBase(),
+    state.loadTombstones ? state.loadTombstones() : Promise.resolve({} as Tombstones)
   ])
   // Same file, different spelling (APFS is case-insensitive, Android isn't): take the Mac's.
   await adoptCase(fs, local, remoteMan, report)
@@ -394,6 +414,14 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
   // Repair: forget what we think was synced for anything one side lacks, so
   // nothing is read as a deletion — missing files are copied, never deleted.
   if (opts.repair) base = Object.fromEntries(Object.entries(base).filter(([p]) => p in local && p in remoteMan))
+  // Repair never treats anything as deleted: remembered deletions don't apply
+  // (a restored file is committed again below, which drops its tombstone).
+  // Expired tombstones are ignored too, so an intentional restore sticks once
+  // the memory window is over.
+  const ttl = opts.tombstoneMs ?? TOMBSTONE_TTL_MS
+  const tombstones: Tombstones = opts.repair
+    ? {}
+    : Object.fromEntries(Object.entries(savedTombstones).filter(([, t]) => clock() - t.at <= ttl))
   // Conflict copies identical to what's kept (left behind by the v0.2.13 loop) → trash, on both sides.
   for (const p of redundantCopies(local, { bumps: opts.repair })) {
     const h = local[p]!.hash
@@ -408,7 +436,7 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
     report.cleaned = (report.cleaned ?? 0) + 1
     report.changedLocal.push(p)
   }
-  let ops = plan(local, remoteMan, base)
+  let ops = plan(local, remoteMan, base, tombstones)
   // Renames that also changed the note (Mac title → filename, edit + rename) arrive as
   // "X gone, Y new"; pair them back up into moves before anything is deleted.
   const prefetched: Record<string, Uint8Array> = {}
@@ -453,8 +481,13 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
       return false
     }
   }
-  const defer = (): void => {
+  /** Paths whose old base entry must survive this run (deferred / skipped ops). */
+  const keepBase = new Set<string>()
+  const defer = (path?: string): void => {
     report.deferred = (report.deferred ?? 0) + 1
+    // Never advance/forget the ancestor of a path that didn't converge: the next
+    // run needs it to tell "deleted here, unchanged there" from "new there".
+    if (path) keepBase.add(path)
   }
   const all = transferOrder(
     [...new Set([...pullSet, ...mergeFrom])].filter((p) => !(p in prefetched)),
@@ -473,7 +506,7 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
     const want = remoteMan[p]!.hash
     if (mergeFrom.has(p)) fetched[p] = data
     if (!pullSet.has(p)) return
-    if (await editedSince(p)) return defer()
+    if (await editedSince(p)) return defer(p)
     await fs.write(p, data, want)
     touched.add(p)
     written.add(p)
@@ -527,12 +560,14 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
     if (gone) {
       await store.drop(e.hash).catch(() => undefined)
       report.skipped = (report.skipped ?? 0) + 1
+      keepBase.add(p) // the Mac changed it: next run re-plans, don't forget the ancestor
       continue
     }
     const data = await store.read(e.hash)
     if (sha256(data) !== e.hash) {
       await store.drop(e.hash) // damaged: start clean next time
       report.skipped = (report.skipped ?? 0) + 1
+      keepBase.add(p)
       continue
     }
     await land(p, data)
@@ -561,6 +596,8 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
   const writes: Array<{ path: string; data: Uint8Array }> = []
   const deletes: string[] = []
   const pushPaths: string[] = []
+  /** Remote state as the apply will leave it: planned moves are applied before writes. */
+  const expectedRemote: Manifest = { ...remoteMan }
 
   progress.phase('applying')
   for (const o of ops as Op[]) {
@@ -568,9 +605,13 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
       case 'pull': {
         if (written.has(o.path)) break
         const data = prefetched[o.path]
-        if (!data || sha256(data) !== o.hash) break // vanished / changed remotely mid-sync; next run sorts it out
+        if (!data || sha256(data) !== o.hash) {
+          // vanished / changed remotely mid-sync; next run sorts it out
+          keepBase.add(o.path)
+          break
+        }
         if (await editedSince(o.path)) {
-          defer()
+          defer(o.path)
           break
         }
         await fs.write(o.path, data, o.hash)
@@ -585,7 +626,7 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
         break
       case 'deleteLocal':
         if (await editedSince(o.path)) {
-          defer() // edited here while we synced: the edit wins, next run pushes it
+          defer(o.path) // edited here while we synced: the edit wins, next run pushes it
           break
         }
         await fs.remove(o.path)
@@ -599,7 +640,8 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
         break
       case 'moveLocal':
         if ((await editedSince(o.from)) || (await editedSince(o.to))) {
-          defer()
+          defer(o.from)
+          defer(o.to)
           break
         }
         await fs.move(o.from, o.to)
@@ -610,11 +652,20 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
         break
       case 'moveRemote':
         moves.push({ from: o.from, to: o.to })
+        // The Mac applies moves before writes: a write to the new path replaces the
+        // moved file, so its `expect` is the moved content, not "no file there".
+        if (remoteMan[o.from]) {
+          expectedRemote[o.to] = remoteMan[o.from]!
+          delete expectedRemote[o.from]
+        }
         report.moved++
         break
       case 'merge': {
         const theirs = fetched[o.remoteFrom ?? o.path]
-        if (!theirs) break
+        if (!theirs) {
+          keepBase.add(o.path)
+          break
+        }
         const ours = await fs.read(o.path)
         const localTime = local[o.localFrom ?? o.path]?.mtime
         const remoteTime = remoteMan[o.remoteFrom ?? o.path]?.mtime
@@ -716,10 +767,10 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
         localNow[w.path]?.hash === undefined || localNow[w.path]!.size !== w.data.length
           ? sha256(w.data)
           : localNow[w.path]!.hash,
-      expect: remoteMan[w.path]?.hash ?? null
+      expect: expectedRemote[w.path]?.hash ?? null
     })
     const deleteExpect: Record<string, string> = {}
-    for (const d of deletes) if (remoteMan[d]) deleteExpect[d] = remoteMan[d]!.hash
+    for (const d of deletes) if (expectedRemote[d]) deleteExpect[d] = expectedRemote[d]!.hash
     // Big files: resumable chunked upload first (Mac feature `chunks`).
     const small: typeof writes = []
     for (const w of writes) {
@@ -772,15 +823,24 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
     }
   }
 
-  // Writes / deletes the Mac left alone because its copy changed while we ran.
-  for (const w of writes)
-    if (
-      remoteAfter[w.path] &&
-      remoteAfter[w.path]!.hash !== localNow[w.path]?.hash &&
-      remoteAfter[w.path]!.hash !== remoteMan[w.path]?.hash
-    )
-      defer()
-  for (const d of deletes) if (remoteAfter[d] && remoteAfter[d]!.hash !== remoteMan[d]?.hash) defer()
+  // Writes / deletes the Mac left alone because its copy changed while we ran (or a
+  // move raced them): compare with what should be there after a successful apply.
+  for (const w of writes) if (remoteAfter[w.path]?.hash !== localNow[w.path]?.hash) defer(w.path)
+  for (const d of deletes) if (remoteAfter[d]) defer(d)
+  // Remember deletions that landed, so a stale copy on the other side can't
+  // resurrect them once the base entry is gone (trash restore, re-save, an
+  // offline device). A later edit has different content and still wins.
+  const remembered: Tombstones = { ...savedTombstones }
+  const remember = (path: string, hash: string | undefined, mtime: number): void => {
+    if (hash) remembered[path] = { hash, mtime, at: clock() }
+  }
+  for (const d of deletes) if (!remoteAfter[d]) remember(d, remoteMan[d]?.hash ?? base[d], remoteMan[d]?.mtime ?? 0)
+  // A move that didn't land leaves its source behind: keep the ancestor for both paths.
+  for (const m of moves)
+    if (remoteAfter[m.from]) {
+      defer(m.from)
+      defer(m.to)
+    }
 
   // Pushed `work/x.md`, the Mac stored it as `Work/x.md`: follow its spelling now, not next run.
   await adoptCase(fs, localNow, remoteAfter, report)
@@ -817,7 +877,27 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
       keep.add(previous)
     } else delete committed[p]
   }
+  // Deferred / skipped paths keep their last agreed ancestor: without it the next
+  // run reads a file left on one side as new and copies it back (or merges blind).
+  for (const p of keepBase) {
+    const previous = base[p]
+    if (previous && committed[p] === undefined) {
+      committed[p] = previous
+      keep.add(previous)
+    }
+  }
   await state.saveBase(committed)
+  // Tombstones: keep the ones whose path is still absent on both sides and
+  // isn't too old. A path that exists again (restored, re-created, edited) is
+  // dropped: the deletion is over.
+  const at = clock()
+  const kept: Tombstones = {}
+  const alive = Object.entries(remembered)
+    .filter(([p, t]) => committed[p] === undefined && at - t.at <= ttl)
+    .sort((a, b) => b[1].at - a[1].at)
+    .slice(0, MAX_TOMBSTONES)
+  for (const [p, t] of alive) kept[p] = t
+  await state.saveTombstones?.(kept)
   await state.pruneTexts(keep)
   return report
 }

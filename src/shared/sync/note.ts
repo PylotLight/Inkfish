@@ -1,5 +1,5 @@
 import { joinEntries, splitEntries } from '../daily'
-import { mergeText } from './diff3'
+import { conflictBlock, mergeText } from './diff3'
 
 /**
  * Note-aware merges. Frontmatter merges per top-level key (raw lines kept, so
@@ -98,11 +98,11 @@ function mergeFm(
       const lt = t && listItems(t)
       if (lo && lt) {
         const baseItems = b ? (listItems(b) ?? []) : []
-        const all = new Set([...baseItems, ...lo, ...lt])
-        const additions = [...all].filter((item) => !baseItems.includes(item)).sort()
-        lines = [`${k}:`, ...baseItems.filter((item) => all.has(item)), ...additions].map((line, i) =>
-          i === 0 ? line : `  - ${line}`
-        )
+        // Three-way for lists: an item still in base survives only if BOTH sides
+        // kept it (one side removing a tag means it's gone); new items union.
+        const kept = baseItems.filter((item) => lo.includes(item) && lt.includes(item))
+        const additions = [...new Set([...lo, ...lt])].filter((item) => !baseItems.includes(item)).sort()
+        lines = [`${k}:`, ...kept, ...additions].map((line, i) => (i === 0 ? line : `  - ${line}`))
       } else {
         const merged = mergeText(value(b), value(o), value(t))
         clean &&= merged.clean
@@ -133,9 +133,39 @@ export function mergeNote(base: string, ours: string, theirs: string): NoteMerge
   }
 }
 
+/**
+ * Last-resort merge when the common ancestor text is gone. Shared leading and
+ * trailing lines appear once; only the differing middle is preserved twice with
+ * markers (instead of embedding both whole files, which repeated merges nest and
+ * grow). When one side only added lines, the addition merges cleanly.
+ */
+export function mergeNoBase(ours: string, theirs: string): NoteMergeResult {
+  if (ours === theirs) return { clean: true, text: ours }
+  const a = ours.split('\n')
+  const b = theirs.split('\n')
+  let pre = 0
+  while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++
+  let endA = a.length
+  let endB = b.length
+  while (endA > pre && endB > pre && a[endA - 1] === b[endB - 1]) {
+    endA--
+    endB--
+  }
+  const prefix = a.slice(0, pre)
+  const suffix = a.slice(endA)
+  const midA = a.slice(pre, endA)
+  const midB = b.slice(pre, endB)
+  const join = (mid: string[]): string => [...prefix, ...mid, ...suffix].join('\n')
+  if (midA.length === 0) return { clean: true, text: join(midB) }
+  if (midB.length === 0) return { clean: true, text: join(midA) }
+  return { clean: false, text: [...prefix, ...conflictBlock(midA, midB), ...suffix].join('\n') }
+}
+
 /** Day log: union of plain/timestamped bullets and legacy `## HH:MM` sections, deduped.
- *  Timestamped entries sort by time; untimed bullets retain stable side/order after them. */
-export function mergeDaily(ours: string, theirs: string): string {
+ *  Timestamped entries sort by time; untimed bullets retain stable side/order after them.
+ *  With a base, entries removed (or edited away) on one side are not resurrected by
+ *  the other side's unchanged copy. */
+export function mergeDaily(ours: string, theirs: string, base?: string): string {
   const parse = (md: string): { fm: Fm | null; head: string; blocks: ReturnType<typeof splitEntries>['blocks'] } => {
     const { fm, body } = splitFrontmatter(md)
     const { head, blocks } = splitEntries(body)
@@ -143,13 +173,30 @@ export function mergeDaily(ours: string, theirs: string): string {
   }
   const o = parse(ours),
     t = parse(theirs)
+  const b = base === undefined ? null : parse(base)
+  const key = (x: { text: string }): string => x.text.replace(/\s+/g, ' ').trim()
+  const oKeys = new Set(o.blocks.map(key))
+  const tKeys = new Set(t.blocks.map(key))
+  const bKeys = new Set((b?.blocks ?? []).map(key))
   const seen = new Set<string>()
   const all: Array<{ time: string; text: string; bullet: boolean; i: number }> = []
-  for (const b of [...o.blocks, ...t.blocks]) {
-    const key = b.text.replace(/\s+/g, ' ').trim()
-    if (seen.has(key)) continue
-    seen.add(key)
-    all.push({ ...b, i: all.length })
+  const add = (blocks: ReturnType<typeof splitEntries>['blocks']): void => {
+    for (const blk of blocks) {
+      const k = key(blk)
+      if (seen.has(k)) continue
+      seen.add(k)
+      all.push({ ...blk, i: all.length })
+    }
+  }
+  if (b) {
+    // Base entries both sides still hold survive once; one side dropping an entry
+    // means it was deleted or edited there, so the old text must not come back.
+    add(b.blocks.filter((blk) => oKeys.has(key(blk)) && tKeys.has(key(blk))))
+    add(o.blocks.filter((blk) => !bKeys.has(key(blk))))
+    add(t.blocks.filter((blk) => !bKeys.has(key(blk))))
+  } else {
+    add(o.blocks)
+    add(t.blocks)
   }
   // Stable sort timestamped entries by time, then keep untimed bullets in side/order sequence.
   all.sort((a, b) => {

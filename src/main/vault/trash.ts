@@ -1,4 +1,15 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync
+} from 'node:fs'
 import { basename, dirname, extname, join, relative } from 'node:path'
 import { appDataDir } from './appdata'
 import { assertInside } from './fs'
@@ -12,6 +23,24 @@ function trashDir(): string | null {
   const data = appDataDir()
   if (!data) return null
   return join(data, 'trash')
+}
+
+/**
+ * Give a restored file (or every file in a restored folder) a fresh mtime.
+ * Sync remembers deletions by content hash + the other side's mtime: a copy
+ * that comes back with both unchanged is stale and gets deleted again, while
+ * a restore (this) reads as a deliberate new version and syncs back.
+ */
+function touch(p: string): void {
+  try {
+    if (statSync(p).isDirectory()) for (const n of readdirSync(p)) touch(join(p, n))
+    else {
+      const now = new Date()
+      utimesSync(p, now, now)
+    }
+  } catch {
+    // best effort: the restore itself already happened
+  }
 }
 
 function trashManifest(dir: string): TrashEntry[] {
@@ -138,6 +167,7 @@ export function restoreTrashEntries(
       cpSync(src, dest, { recursive: true })
       rmSync(src, { recursive: true, force: true })
     }
+    touch(dest)
     done.push({ rel: relative(root, dest), scope: entryScope(e), isDir: e.isDir })
   }
   writeManifest(dir, keep)

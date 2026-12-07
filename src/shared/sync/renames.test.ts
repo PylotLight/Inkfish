@@ -99,8 +99,27 @@ function macRemote(mac: MemFs, log: ApplyLog = []): Remote {
     async apply(r) {
       log.push({ moves: r.moves, writes: r.writes.map((w) => w.path), deletes: r.deletes })
       for (const m of r.moves) await mac.move(m.from, m.to)
-      for (const w of r.writes) await mac.write(w.path, w.data)
-      for (const d of r.deletes) await mac.remove(d)
+      const cur = (p: string): string | null => {
+        const d = mac.files.get(p)
+        return d ? sha256(d) : null
+      }
+      // Same guards as the real Mac handler: a write/delete planned against an older
+      // version is left for the next run instead of clobbering a concurrent edit.
+      for (const w of r.writes) {
+        if (w.expect !== undefined) {
+          const c = cur(w.path)
+          if (c !== w.expect && c !== w.hash) continue
+        }
+        await mac.write(w.path, w.data)
+      }
+      for (const d of r.deletes) {
+        const want = r.deleteExpect?.[d]
+        if (want !== undefined) {
+          const c = cur(d)
+          if (c === null || c !== want) continue
+        }
+        await mac.remove(d)
+      }
       return mac.list()
     }
   }
@@ -231,6 +250,43 @@ describe('runSync: renames arrive as moves (against an unchanged protocol-v1 Mac
     expect(mac.trashed).toEqual([])
     expect(mac.paths()).toEqual(['work/Groceries.md'])
     expect(mac.text('work/Groceries.md')).toBe(titled)
+    // A second run has nothing left to do: no duplicated content, no conflict copy.
+    const again = await sync()
+    expect(again.conflicts).toEqual([])
+    expect(phone.paths()).toEqual(['work/Groceries.md'])
+    expect(phone.text('work/Groceries.md')).toBe(titled)
+  })
+
+  test('a deferred delete keeps the base entry instead of forgetting the ancestor', async () => {
+    const mac = new MemFs({ 'work/a.md': body })
+    const phone = new MemFs()
+    const state = new MemState()
+    const inner = macRemote(mac)
+    // After the first run, report a stale manifest for a.md: the phone plans a
+    // delete against the old hash while the Mac already holds an edit.
+    let stale = false
+    const remote: Remote = {
+      ...inner,
+      manifest: async () => {
+        const m = await inner.manifest()
+        const entry = m['work/a.md']
+        return stale && entry ? { ...m, 'work/a.md': { ...entry, hash: sha256(utf8Encode(body)) } } : m
+      }
+    }
+    const sync = (): ReturnType<typeof runSync> =>
+      runSync({ fs: phone, remote, state, remoteName: 'Mac', now: new Date(2026, 9, 19, 9, 0) })
+    await sync()
+    await phone.remove('work/a.md')
+    mac.set('work/a.md', `${body}- butter\n`)
+    stale = true
+    const r = await sync()
+    expect(r.deferred).toBeGreaterThan(0)
+    expect(state.base['work/a.md']).toBe(sha256(utf8Encode(body)))
+    // Edit beats delete (by design): the Mac version arrives once.
+    stale = false
+    await sync()
+    expect(phone.text('work/a.md')).toBe(`${body}- butter\n`)
+    expect(phone.paths()).toEqual(['work/a.md'])
   })
 
   test('phone renames while the Mac edits the old path → merged at the new path', async () => {

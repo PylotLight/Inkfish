@@ -5,7 +5,7 @@ import { sha256 } from './hash'
 import { utf8Decode, utf8Encode, toBase64 } from './bytes'
 import { PEER_HEADER } from './protocol'
 import type { PeerRecord } from './server'
-import type { Base, Manifest } from './plan'
+import type { Base, Manifest, Tombstones } from './plan'
 import type { Remote, SyncFs, SyncState } from './engine'
 
 /**
@@ -179,12 +179,19 @@ export class CiFs implements SyncFs {
 
 export class MemState implements SyncState {
   base: Base = {}
+  tombstones: Tombstones = {}
   texts = new Map<string, string>()
   async loadBase(): Promise<Base> {
     return { ...this.base }
   }
   async saveBase(b: Base): Promise<void> {
     this.base = b
+  }
+  async loadTombstones(): Promise<Tombstones> {
+    return { ...this.tombstones }
+  }
+  async saveTombstones(t: Tombstones): Promise<void> {
+    this.tombstones = t
   }
   async getText(h: string): Promise<string | null> {
     return this.texts.get(h) ?? null

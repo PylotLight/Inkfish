@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { runSync, type SyncReport } from './engine'
+import { runSync, TOMBSTONE_TTL_MS, type SyncReport } from './engine'
 import { CiFs, MemFs, MemState, hashes, wired } from './testkit'
 import { utf8Encode } from './bytes'
+import { sha256 } from './hash'
 import { bumpOriginal, caseAdoptions, conflictOriginal, redundantCopies } from './paths'
 import type { Manifest } from './plan'
 
@@ -373,6 +374,107 @@ describe('repair', () => {
     expect(r.cleaned).toBe(1)
     expect(mac.paths()).toEqual(['Work/a.md'])
     await expectConverged(phone, mac)
+  })
+})
+
+describe('deletion tombstones', () => {
+  const A = 'A\n'
+
+  /** Phone pulls Work/a.md, deletes it, syncs: the Mac copy is gone and the deletion remembered. */
+  async function deleted(): Promise<{
+    mac: CiFs
+    phone: MemFs
+    state: MemState
+    remote: ReturnType<typeof wired>['remote']
+  }> {
+    const mac = new CiFs({ 'Work/a.md': A })
+    const phone = new MemFs()
+    const state = new MemState()
+    const { remote } = wired(mac)
+    await runSync({ fs: phone, remote, state, remoteName: 'Mac' })
+    await phone.remove('Work/a.md')
+    const r = await runSync({ fs: phone, remote, state, remoteName: 'Mac' })
+    expect(r.deleted).toBe(1)
+    expect(mac.paths()).toEqual([])
+    expect(state.tombstones['Work/a.md']).toEqual({ hash: sha256(utf8Encode(A)), mtime: 0, at: expect.any(Number) })
+    return { mac, phone, state, remote }
+  }
+
+  test('an unchanged copy coming back is deleted again, never pulled', async () => {
+    const { mac, phone, state, remote } = await deleted()
+    // Trash restore / an offline device / an editor re-saving the same bytes.
+    await mac.write('Work/a.md', utf8Encode(A))
+    const r = await runSync({ fs: phone, remote, state, remoteName: 'Mac' })
+    expect(r.deleted).toBe(1)
+    expect(r.pulled).toBe(0)
+    expect(mac.paths()).toEqual([])
+    expect([...phone.files.keys()]).toEqual([])
+    // Still remembered, so a second stale copy is handled too.
+    expect(state.tombstones['Work/a.md']).toBeDefined()
+  })
+
+  test('a changed copy is an edit and wins over the deletion', async () => {
+    const { mac, phone, state, remote } = await deleted()
+    await mac.write('Work/a.md', utf8Encode('A edited\n'))
+    const r = await runSync({ fs: phone, remote, state, remoteName: 'Mac' })
+    expect(r.pulled).toBe(1)
+    expect(phone.text('Work/a.md')).toBe('A edited\n')
+    expect(mac.text('Work/a.md')).toBe('A edited\n')
+    expect(state.tombstones['Work/a.md']).toBeUndefined()
+  })
+
+  test('the same bytes with a new mtime are a deliberate restore, not a stale copy', async () => {
+    const { mac, phone, state, remote } = await deleted()
+    await mac.write('Work/a.md', utf8Encode(A))
+    const list = mac.list.bind(mac)
+    mac.list = async () => {
+      const m = await list()
+      m['Work/a.md']!.mtime = Date.now()
+      return m
+    }
+    const r = await runSync({ fs: phone, remote, state, remoteName: 'Mac' })
+    expect(r.pulled).toBe(1)
+    expect(phone.text('Work/a.md')).toBe(A)
+    expect(state.tombstones['Work/a.md']).toBeUndefined()
+  })
+
+  test('re-creating the note on the phone clears the tombstone and keeps it', async () => {
+    const { mac, phone, state, remote } = await deleted()
+    await phone.write('Work/a.md', utf8Encode(A))
+    const r = await runSync({ fs: phone, remote, state, remoteName: 'Mac' })
+    expect(r.pushed).toBe(1)
+    expect(mac.text('Work/a.md')).toBe(A)
+    expect(phone.text('Work/a.md')).toBe(A)
+    expect(state.tombstones['Work/a.md']).toBeUndefined()
+  })
+
+  test('expires after the TTL so an intentional restore eventually sticks', async () => {
+    const mac = new CiFs({ 'Work/a.md': A })
+    const phone = new MemFs()
+    const state = new MemState()
+    const { remote } = wired(mac)
+    let now = 1_000_000
+    const clock = (): number => now
+    await runSync({ fs: phone, remote, state, remoteName: 'Mac', clock })
+    await phone.remove('Work/a.md')
+    await runSync({ fs: phone, remote, state, remoteName: 'Mac', clock })
+    expect(state.tombstones['Work/a.md']).toBeDefined()
+    now += TOMBSTONE_TTL_MS + 1
+    await mac.write('Work/a.md', utf8Encode(A))
+    const r = await runSync({ fs: phone, remote, state, remoteName: 'Mac', clock })
+    expect(r.pulled).toBe(1)
+    expect(phone.text('Work/a.md')).toBe(A)
+    expect(state.tombstones['Work/a.md']).toBeUndefined()
+  })
+
+  test('repair ignores tombstones and brings the file back', async () => {
+    const { mac, phone, state, remote } = await deleted()
+    await mac.write('Work/a.md', utf8Encode(A))
+    const r = await runSync({ fs: phone, remote, state, remoteName: 'Mac', repair: true })
+    expect(r.deleted).toBe(0)
+    expect(phone.text('Work/a.md')).toBe(A)
+    expect(mac.text('Work/a.md')).toBe(A)
+    expect(state.tombstones['Work/a.md']).toBeUndefined()
   })
 })
 
