@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-07
+
+### Added
+
+- **(android)** Add SAF-backed shared vault ([670e8dd](https://github.com/PylotLight/Inkfish/commit/670e8dda9ee013183bc1843ea9bbc67a7144b7c3))
+- **(android)** Add live Markdown editor ([67b38a0](https://github.com/PylotLight/Inkfish/commit/67b38a016a720d3beda7e87568c210b986dda3de))
+- **(files)** Open external Markdown in editable preview tabs ([73d18a4](https://github.com/PylotLight/Inkfish/commit/73d18a42e80264576f9b4463ad7407e52e69da0f))
+- **(folders)** Add a + action to create a note in a folder ([0d11ac7](https://github.com/PylotLight/Inkfish/commit/0d11ac76f61d0315e10ccb068bf185987fc8ec2c))
+
+### Fixed
+
+- **(android)** Rehash Markdown notes during sync ([25b014c](https://github.com/PylotLight/Inkfish/commit/25b014cacf606a2561b60542386bd96938256002))
+- **(android)** Declare SAF module namespace ([2491961](https://github.com/PylotLight/Inkfish/commit/249196115b5e7735eaf1b951c44ddcf8eff642d0))
+- **(android)** Pass SAF tree strings to helpers ([2951cbb](https://github.com/PylotLight/Inkfish/commit/2951cbb7ab32d256536ddc53486cf50c063ad005))
+- **(android)** Sync DOM editor npm lockfile ([edc7cee](https://github.com/PylotLight/Inkfish/commit/edc7ceee394560078cfb52607a080d93abb8f397))
+- **(android)** Keep editor focused during autosave ([12f4f32](https://github.com/PylotLight/Inkfish/commit/12f4f32463ecabac18eb419a1d786d3a674d6396))
+- **(android)** Back off sync checks while Mac is offline ([5b3e8dd](https://github.com/PylotLight/Inkfish/commit/5b3e8dda025c4d88b86295f574894f9911d60688))
+- **(android)** Add direct image gestures ([8ba16d6](https://github.com/PylotLight/Inkfish/commit/8ba16d65645c71c6010c4ef73aca33c70a9fd462))
+- **(android)** Handle checklist IME and photo attachments ([ae79c96](https://github.com/PylotLight/Inkfish/commit/ae79c9676b9aa283cd888b58ad4cd597ad0890fd))
+- **(sync)** Merge independent adjacent note edits ([8352a5f](https://github.com/PylotLight/Inkfish/commit/8352a5f804852aaf669ecb58dc85c21271731e92))
+- **(sync)** Merge independent same-line note edits ([1a578f5](https://github.com/PylotLight/Inkfish/commit/1a578f5fc61a92b21bc27f6d587eb438676f8461))
+- **(editor)** Align markerless task checkboxes with bullets ([2b7c86c](https://github.com/PylotLight/Inkfish/commit/2b7c86c327df09e5497bb4efa16670a8ba51e87a))
+- **(sync)** Keep deleted and merged notes in sync ([3c722aa](https://github.com/PylotLight/Inkfish/commit/3c722aaaebc00b2be081fae9366c7b0362a58a00))
+
+### Other
+
+- Improve Android checklist and editor workflows ([fc82967](https://github.com/PylotLight/Inkfish/commit/fc82967b4f83e7ff7d4966d8f7520fbc7f0c108d))
+- Fix Android update resume and editor focus stability ([a1397b9](https://github.com/PylotLight/Inkfish/commit/a1397b9b56ffab7a38dffb206fa291ba907815ae))
+- Fix Android checklist Enter continuation ([957f641](https://github.com/PylotLight/Inkfish/commit/957f641cad35fbeb29bc147713234f354800c9d9))
+- Preserve overlapping Markdown edits inline ([d5ff7d1](https://github.com/PylotLight/Inkfish/commit/d5ff7d18bb3f028e287b73cd6c0604688f13ced8))
+
 ## [0.3.0] - 2026-10-30
 
 ### Added
@@ -444,6 +475,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sidebar Obsidian pass: bare text tree rows, chevron-only folders, indent guides, top icon toolbar, single-line kind chips ([d162537](https://github.com/PylotLight/Inkfish/commit/d162537fceb4133c00031dfa3f5976f3360a1738))
 - Bigger icon, aligned line numbers, font dropdowns, code highlight + copy ([bdbd1bb](https://github.com/PylotLight/Inkfish/commit/bdbd1bb5159460a2934ac173c6d0f62846649bde))
 
+[0.3.1]: https://github.com/PylotLight/Inkfish/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/PylotLight/Inkfish/compare/v0.2.20...v0.3.0
 [0.2.20]: https://github.com/PylotLight/Inkfish/compare/v0.2.19...v0.2.20
 [0.2.19]: https://github.com/PylotLight/Inkfish/compare/v0.2.18...v0.2.19
