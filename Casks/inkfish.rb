@@ -2,8 +2,8 @@
 # Updated automatically by .github/workflows/release.yml on every release.
 # Edit Casks/inkfish.rb.tmpl instead — this file is rendered from it.
 cask "inkfish" do
-  version "0.3.2"
-  sha256 "ef7f20cae86689f725253e772d529bec198c010da0088ca71f08db109851c1de"
+  version "0.3.3"
+  sha256 "5d19beb3f70c46fc3c3b91df7ab4e4ba8f11b8287af2457b83d8cf0789ddfe71"
 
   url "https://github.com/PylotLight/Inkfish/releases/download/v#{version}/Inkfish-#{version}-mac-arm64.zip"
   name "Inkfish"
