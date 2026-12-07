@@ -287,6 +287,7 @@ export default function Sidebar({
               onMenu={(target, x, y) => setMenu({ x, y, target })}
               onNewNote={() => doCreateFile(targetDir)}
               onNewFolder={doCreateFolder}
+              onNewNoteIn={(rel) => doCreateFile(rel)}
               targetDir={targetDir}
               onMove={(rel, k, dest) => void doMove(rel, k, dest)}
               onMoveMany={(items, dest) => void doMoveMany(items, dest)}

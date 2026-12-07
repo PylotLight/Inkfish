@@ -177,6 +177,8 @@ interface Props {
   /** Toolbar: new note / new folder in the current target dir. */
   onNewNote: () => void
   onNewFolder: () => void
+  /** Folder-row + : create a note directly in that folder (keeps the hover target out of the way). */
+  onNewNoteIn?: (rel: string) => void
   /** Current target dir for new notes ('' = vault root). */
   targetDir: string
   /** Optional row under the toolbar (kind filter chips). */
@@ -298,6 +300,7 @@ function FolderTree({
   onMenu,
   onNewNote,
   onNewFolder,
+  onNewNoteIn,
   targetDir,
   filters,
   onMove,
@@ -700,6 +703,7 @@ function FolderTree({
             onPickDir={onPickDir}
             onOpenFile={onOpenFile}
             onMenu={onMenu}
+            onNewNoteIn={onNewNoteIn}
             dnd={dnd}
             sel={sel}
             onRowSel={onRowSel}
@@ -747,6 +751,7 @@ function Node({
   onPickDir,
   onOpenFile,
   onMenu,
+  onNewNoteIn,
   dnd,
   sel,
   onRowSel,
@@ -761,6 +766,8 @@ function Node({
   onPickDir: (rel: string) => void
   onOpenFile: (id: string) => void
   onMenu: (target: TreeTarget, x: number, y: number) => void
+  /** Folder-row + : create a note right in that folder. */
+  onNewNoteIn?: (rel: string) => void
   dnd: Dnd | null
   sel?: Map<string, MoveKind>
   onRowSel?: (rel: string, kind: MoveKind, e: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }) => void
@@ -814,6 +821,19 @@ function Node({
             {node.total}
           </span>
         </button>
+        {onNewNoteIn && (
+          <button
+            className="frow-act"
+            onClick={(e) => {
+              e.stopPropagation()
+              onNewNoteIn(node.rel)
+            }}
+            title={`New note in ${node.rel}`}
+            aria-label={`New note in ${node.name}`}
+          >
+            <Icon name="note-new" size={13} />
+          </button>
+        )}
       </div>
       {open && (
         <div className="fkids">
@@ -834,6 +854,7 @@ function Node({
               onPickDir={onPickDir}
               onOpenFile={onOpenFile}
               onMenu={onMenu}
+              onNewNoteIn={onNewNoteIn}
               dnd={dnd}
               sel={sel}
               onRowSel={onRowSel}
