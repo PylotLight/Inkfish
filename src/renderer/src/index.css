@@ -2140,10 +2140,16 @@ html[data-linenos='off'] .ed-src .cm-gutters {
   display: inline-block;
   width: 1.1em;
 }
-/* Markerless task (`[ ]` without a bullet): no `•`, and the box right-aligns in
- * the task slot so it lines up with bulleted tasks' checkbox. */
+/* Markerless task (`[ ]` without a bullet): no `•`, and the box sits at the
+ * line's left edge like a bullet, with the text hanging after it. */
+.ed-src .cm-line.lp-li-task-nobullet {
+  --lp-hang: 1.1em;
+}
 .ed-src .lp-task-nobullet {
-  text-align: right;
+  width: 1.1em;
+}
+.ed-src .lp-task-nobullet .lp-taskbox {
+  margin-right: 0;
 }
 .ed-src .lp-task-nobullet::before {
   content: none;
@@ -3912,6 +3918,37 @@ button.frow.on,
 
 .frow:hover .fcount {
   opacity: 1;
+}
+
+/* Folder row + : hover-revealed, sits right after the count. */
+.frow .frow-act {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 0.12s ease,
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.frow:hover .frow-act,
+.frow .frow-act:focus-visible {
+  opacity: 1;
+}
+
+.frow .frow-act:hover {
+  color: var(--text);
+  background: var(--panel-strong);
 }
 
 .chips.kinds {

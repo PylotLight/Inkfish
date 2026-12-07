@@ -148,6 +148,23 @@ describe('live preview task checkboxes', () => {
     expect(taskWidgets('- [] todo')).toEqual([{ from: 0, checked: false, bullet: true }])
   })
 
+  /** List-line classes in the doc (`lp-li ...`). */
+  function lineClasses(doc: string): string[] {
+    const state = EditorState.create({ doc })
+    const out: string[] = []
+    buildDecorations(state, opts).between(0, doc.length, (_from, _to, deco) => {
+      const cls = deco.spec.class as string | undefined
+      if (cls?.startsWith('lp-li')) out.push(cls)
+    })
+    return out
+  }
+
+  test('markerless tasks hug the left edge; bulleted tasks keep the wider task slot', () => {
+    expect(lineClasses('[]')).toEqual(['lp-li lp-li-task lp-li-task-nobullet'])
+    expect(lineClasses('[ ] todo')).toEqual(['lp-li lp-li-task lp-li-task-nobullet'])
+    expect(lineClasses('- [ ] todo')).toEqual(['lp-li lp-li-task'])
+  })
+
   test('deeply nested tasks keep their checkbox (no indent cap)', () => {
     const w = taskWidgets('        - [ ] twelve spaces') // 3 levels of 4-space nesting
     expect(w).toHaveLength(1)

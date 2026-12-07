@@ -94,7 +94,7 @@ class BulletWidget extends WidgetType {
 }
 
 /** Task row: rendered bullet + interactive checkbox for `- [ ]` (also `*` / `+`, any depth,
- * or markerless `[ ]` — `bullet: false` drops the `•` and right-aligns the box). */
+ * or markerless `[ ]` — `bullet: false` drops the `•` so the box sits where it would). */
 export class TaskBulletWidget extends WidgetType {
   constructor(
     readonly checked: boolean,
@@ -721,7 +721,7 @@ export function buildDecorations(state: EditorState, opts: LivePreviewOptions): 
       const markerLen = tm[2]?.length ?? 0
       const bulleted = markerLen > 0
       const checked = (tm[3] ?? '').toLowerCase() === 'x'
-      if (!quoted) listLine(restBase, tm[1] ?? '', 'lp-li-task')
+      if (!quoted) listLine(restBase, tm[1] ?? '', bulleted ? 'lp-li-task' : 'lp-li-task lp-li-task-nobullet')
       const openBracket = restBase + indentLen + markerLen
       const checkPos = openBracket + 1
       // In both cases the widget starts right after the indent: bulleted it also
