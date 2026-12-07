@@ -1,19 +1,10 @@
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import {
-  chmodSync,
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync
-} from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { copyBundle } from './lib/bundle-links'
 
 const TAG = 'b11946'
 const ARCHIVE = `llama-${TAG}-bin-macos-arm64.tar.gz`
@@ -22,7 +13,9 @@ const SIZE = 16_438_371
 const SHA256 = 'd618da5e7bbb19077f086e6a7e1d77eab55b9bfd481f7531aadada86d13db9ed'
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const OUTPUT = join(ROOT, 'llm', 'bin')
-const VERSION_MARKER = `tag=${TAG}\nsha256=${SHA256}\n`
+// links=relative: a bundle copied before the verbatim-symlink fix has absolute
+// links into the build temp dir, so it must be fetched again even if the tag matches.
+const VERSION_MARKER = `tag=${TAG}\nsha256=${SHA256}\nlinks=relative\n`
 
 if (process.platform !== 'darwin' || process.arch !== 'arm64') {
   console.log('[llama] pinned llama-server bundle is macOS ARM64 only; skipping on this build host')
@@ -77,7 +70,7 @@ try {
 
   mkdirSync(dirname(OUTPUT), { recursive: true })
   rmSync(staged, { recursive: true, force: true })
-  cpSync(source, staged, { recursive: true })
+  copyBundle(source, staged)
   chmodSync(join(staged, 'llama-server'), 0o755)
   writeFileSync(join(staged, 'VERSION'), VERSION_MARKER, 'utf8')
   rmSync(OUTPUT, { recursive: true, force: true })
