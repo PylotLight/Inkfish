@@ -25,7 +25,7 @@ import type { SyncBadge } from '../shared/sync-badge'
 import type { SyncLogEntry } from '../shared/sync'
 import { planEditorSave } from '../shared/autosave'
 import { isExternalId, externalPathFromId } from '../shared/external'
-import { isAllowedExternalPath, readExternalNote, saveExternalNote } from './external'
+import { isAllowedExternalPath, readExternalNote, saveExternalNote, takePendingExternal } from './external'
 import { rescanVaultFromDisk, startVaultWatch } from './watch'
 import { moveEntry, renameEntry, renameToTitle, type MoveEntryResult, type TitleRenameResult } from './move'
 import { isTitleSyncPath, sanitizeFileTitle } from '../shared/title-sync'
@@ -539,6 +539,9 @@ export function registerIpc(): void {
     if (!vaultConfigured()) return null
     return getNote(id, requireNotes().root)
   })
+  // Markdown files the OS/CLI handed us that haven't been opened yet. Pulled by
+  // the renderer on mount (cold start) and whenever `inkfish:open-external` fires.
+  ipcMain.handle('external:take', (): string[] => takePendingExternal())
   ipcMain.handle('notes:search', (_e: IpcMainInvokeEvent, query: string): SearchResult[] => {
     if (!vaultConfigured()) return []
     return searchNotes(query)

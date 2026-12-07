@@ -29,6 +29,25 @@ export function isAllowedExternalPath(abs: string): boolean {
   return allowed.has(resolve(abs))
 }
 
+// Files the OS handed us that the renderer hasn't opened yet. Delivery is
+// pull-based: the window may not exist (a menu-bar app can run with it
+// closed) or may still be loading, so the renderer takes the queue when it is
+// ready and a nudge only tells it to look. Nothing is lost either way.
+const pending: string[] = []
+
+/** Allow a user-chosen file and queue it for the renderer. Returns its absolute path. */
+export function queueExternalFile(raw: string): string | null {
+  const abs = allowExternalFile(raw)
+  if (!abs) return null
+  if (!pending.includes(abs)) pending.push(abs)
+  return abs
+}
+
+/** Everything queued so far, cleared (the renderer is opening them). */
+export function takePendingExternal(): string[] {
+  return pending.splice(0)
+}
+
 /** True for a file the user opened, or one next to it (images referenced by it). */
 export function isAllowedExternalAsset(abs: string): boolean {
   const p = resolve(abs)

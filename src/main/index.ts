@@ -36,7 +36,7 @@ import { closeDb } from './db'
 import { createShutdown } from '../shared/stability'
 import { createQuitFlush } from '../shared/autosave'
 import { isExternalDocPath } from '../shared/external'
-import { allowExternalFile } from './external'
+import { queueExternalFile } from './external'
 import { startSync, stopSync, appendSyncLog } from './sync'
 import { initializeUpdates, registerUpdateIpc } from './updates'
 import { shutdownManagedLfm } from './llama-managed'
@@ -70,24 +70,25 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 // --- external markdown files (Open with Inkfish / CLI / Open…) -----------------
-// Paths that arrived before the main window existed (macOS `open-file` fires early).
-const pendingExternal: string[] = []
+// Startup registers IPC and creates the window in order; open-file can arrive in
+// between, so nothing is shown until that sequence is done (the path is queued).
+let started = false
 
 /** Markdown file paths in an argv, ignoring flags and the executable itself. */
 function externalFilesFromArgv(argv: readonly string[]): string[] {
   return argv.filter((a) => typeof a === 'string' && !a.startsWith('-') && isExternalDocPath(a))
 }
 
-/** Allow + show an external doc in the main window (queued until it exists). */
+/**
+ * Allow an external doc, make sure a window shows it, and nudge the renderer.
+ * The path stays queued until the renderer takes it, so an early `open-file`
+ * (before ready) or a closed main window can't drop it.
+ */
 function openExternalFile(raw: string): void {
-  const abs = allowExternalFile(raw)
-  if (!abs) return
-  if (!getMainWindow()) {
-    pendingExternal.push(abs)
-    return
-  }
+  if (!queueExternalFile(raw)) return
+  if (!started) return // open-file can fire before ready/startup; the renderer takes it on mount
   showWindow()
-  sendToMain('inkfish:open-external', abs)
+  sendToMain('inkfish:open-external')
 }
 
 // macOS delivers file associations here (before ready for a cold launch).
@@ -187,8 +188,9 @@ app
     registerAssetProtocol()
     createWindow()
     createPopover()
-    // Files that arrived before the window existed (cold launch from Finder / CLI).
-    for (const p of pendingExternal.splice(0)) sendToMain('inkfish:open-external', p)
+    // Files that arrived before the window existed (cold launch from Finder / CLI)
+    // are already queued; the renderer takes them when it mounts.
+    started = true
     for (const p of externalFilesFromArgv(process.argv)) openExternalFile(p)
     // Release notifications from the GitHub releases feed (first check ~30 s after launch).
     initializeUpdates()

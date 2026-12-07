@@ -3,7 +3,14 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { externalIdForPath, isExternalId, externalPathFromId, isExternalDocPath } from '../shared/external'
-import { allowExternalFile, isAllowedExternalPath, readExternalNote, saveExternalNote } from './external'
+import {
+  allowExternalFile,
+  isAllowedExternalPath,
+  queueExternalFile,
+  readExternalNote,
+  saveExternalNote,
+  takePendingExternal
+} from './external'
 
 const dir = mkdtempSync(join(tmpdir(), 'inkfish-ext-'))
 
@@ -45,6 +52,17 @@ describe('external documents', () => {
     const saved = saveExternalNote(id, 'ONE\ntwo\nthree\n', base)
     expect(saved).not.toBeNull()
     expect(readFileSync(md, 'utf8')).toBe('ONE\ntwo\nthree\nfour\n')
+  })
+
+  test('opened files wait in a queue until the renderer takes them', () => {
+    const md = join(dir, 'queued.md')
+    writeFileSync(md, '# Q\n')
+    expect(takePendingExternal()).toEqual([])
+    expect(queueExternalFile(md)).toBe(md)
+    expect(queueExternalFile(md)).toBe(md) // one entry, not one per open
+    expect(queueExternalFile(join(dir, 'missing.md'))).toBeNull()
+    expect(takePendingExternal()).toEqual([md])
+    expect(takePendingExternal()).toEqual([])
   })
 
   test('non-markdown or missing paths are refused', () => {

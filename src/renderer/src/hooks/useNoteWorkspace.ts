@@ -770,11 +770,19 @@ export function useNoteWorkspace(input: NoteWorkspaceInput) {
   }, [openToday])
 
   // OS / CLI / second instance handed us a markdown file: open it as a temp tab.
+  // The queue is pulled on mount too, so a file that arrived before this listener
+  // existed (cold launch) or while the window was closed still opens.
   useEffect(() => {
-    return window.api.onOpenExternal((path) => {
+    const open = (paths: string[]): void => {
+      if (!paths.length) return
       setScope('notes')
-      openEntry(externalIdForPath(path), 'note', true)
+      for (const path of paths) openEntry(externalIdForPath(path), 'note', true)
+    }
+    const off = window.api.onOpenExternal(() => {
+      void window.api.takeOpenExternal().then(open)
     })
+    void window.api.takeOpenExternal().then(open)
+    return off
   }, [openEntry, setScope])
 
   const {
