@@ -2,6 +2,7 @@ import { sendAiCommand } from '../nativeAi'
 import { sendNoteAction } from '../noteAction'
 import type { NoteDoc, NoteEntry } from '../../../shared/types'
 import { dirOf, type MoveItem } from '../../../shared/note-move'
+import { isExternalId } from '../../../shared/external'
 import type { Anchor } from '../views/DeletePopover'
 import type { MenuItem } from '../views/Dialogs'
 import type { Selection, Tab, TabGroup, MenuTarget } from './types'
@@ -141,23 +142,28 @@ export function buildMenuItems(ctx: CtxMenuContext): (target: MenuTarget) => Men
     }
     if (target.kind === 'open-note') {
       if (!doc) return []
+      const ext = isExternalId(doc.id)
       // Editor-level actions for any open note; file-level ones for vault notes only.
       const items: MenuItem[] = [
         { label: 'Find in note  ⌘F', action: () => sendNoteAction('find') },
-        { label: 'Note history', action: () => sendNoteAction('history') },
+        ...(ext ? [] : [{ label: 'Note history', action: () => sendNoteAction('history') }]),
         { label: 'Raw / Processed view  ⇧⌥P', action: () => sendAiCommand('toggle-view') },
         { label: 'Process selection…  ⇧⌥S', action: () => sendAiCommand('process-selection') }
       ]
       if (sel?.origin === 'note') {
         const rel = doc.path
         const name = titleOf(doc)
-        items.push(
-          { label: 'Pop out to Mini Window  ⌘⇧M', action: () => popOut(doc.id) },
-          { label: 'Reveal in Finder', action: () => void window.api.files.reveal(rel) },
-          { label: 'Move to…', action: () => openMovePicker([{ rel, kind: 'file' }], name, menu?.x, menu?.y) },
-          { label: 'Rename…', action: () => startNoteRename(doc) },
-          { label: `Delete “${name.slice(0, 32)}”…`, danger: true, action: () => void deleteNote(doc, null, false) }
-        )
+        items.push({ label: 'Pop out to Mini Window  ⌘⇧M', action: () => popOut(doc.id) })
+        if (ext) {
+          items.push({ label: 'Reveal in Finder', action: () => void window.api.notes.reveal(doc.id) })
+        } else {
+          items.push(
+            { label: 'Reveal in Finder', action: () => void window.api.files.reveal(rel) },
+            { label: 'Move to…', action: () => openMovePicker([{ rel, kind: 'file' }], name, menu?.x, menu?.y) },
+            { label: 'Rename…', action: () => startNoteRename(doc) },
+            { label: `Delete “${name.slice(0, 32)}”…`, danger: true, action: () => void deleteNote(doc, null, false) }
+          )
+        }
       }
       return items
     }

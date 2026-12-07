@@ -155,7 +155,9 @@ export function useFileActions(input: FileActionsInput) {
             .then((all) => {
               setAllNotes(all)
               const found = all.find((n) => n.path === rel)
-              if (found) selectNote(found.id, false)
+              // Opens as a temp tab: it sticks once you type (or pin it), and an untouched
+              // empty note just steps aside for the next selection.
+              if (found) selectNote(found.id)
             })
             .catch(console.error)
           refreshInbox()

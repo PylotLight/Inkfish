@@ -24,6 +24,8 @@ import {
 import type { SyncBadge } from '../shared/sync-badge'
 import type { SyncLogEntry } from '../shared/sync'
 import { planEditorSave } from '../shared/autosave'
+import { isExternalId, externalPathFromId } from '../shared/external'
+import { isAllowedExternalPath, readExternalNote, saveExternalNote } from './external'
 import { rescanVaultFromDisk, startVaultWatch } from './watch'
 import { moveEntry, renameEntry, renameToTitle, type MoveEntryResult, type TitleRenameResult } from './move'
 import { isTitleSyncPath, sanitizeFileTitle } from '../shared/title-sync'
@@ -533,6 +535,7 @@ export function registerIpc(): void {
     return listNotes(projectId)
   })
   ipcMain.handle('notes:get', (_e: IpcMainInvokeEvent, id: string): NoteDoc | null => {
+    if (isExternalId(id)) return readExternalNote(id)
     if (!vaultConfigured()) return null
     return getNote(id, requireNotes().root)
   })
@@ -546,7 +549,10 @@ export function registerIpc(): void {
   })
   // Autosave writes land here (debounced in the renderer, flushed on switch/blur/quit).
   const saveNoteText = (sender: WebContents, id: unknown, markdown: unknown, base: unknown): NoteDoc | null => {
-    if (typeof id !== 'string' || typeof markdown !== 'string' || !vaultConfigured()) return null
+    if (typeof id !== 'string' || typeof markdown !== 'string') return null
+    // External docs bypass the vault (read/write in place, still allowlisted).
+    if (isExternalId(id)) return saveExternalNote(id, markdown, typeof base === 'string' ? base : undefined)
+    if (!vaultConfigured()) return null
     const paths = requireNotes()
     const doc = getNote(id, paths.root)
     if (!doc) return null
@@ -626,6 +632,12 @@ export function registerIpc(): void {
     e.returnValue = ok
   })
   ipcMain.handle('notes:reveal', (_e: IpcMainInvokeEvent, id: string): boolean => {
+    if (isExternalId(id)) {
+      const abs = externalPathFromId(id)
+      if (!abs || !isAllowedExternalPath(abs)) return false
+      void shell.showItemInFolder(abs)
+      return true
+    }
     const paths = requireNotes()
     const doc = getNote(id, paths.root)
     if (!doc) return false

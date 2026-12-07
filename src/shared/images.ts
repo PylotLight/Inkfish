@@ -11,6 +11,8 @@
  * its case and survives Chromium's standard-scheme host normalisation.
  */
 
+import { EXTERNAL_ID_PREFIX } from './external'
+
 export const ASSET_HOST = 'vault'
 
 export interface ImageRef {
@@ -211,7 +213,18 @@ export function imageCandidates(src: string, notePath?: string | null): string[]
   } catch {
     // keep raw — a literal `%` in a filename
   }
-  const rooted = decoded.startsWith('/')
+  const rooted = decoded.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(decoded)
+  // External documents live outside the vault: resolve against their own folder and
+  // let the asset protocol (which checks the allowlist) serve it.
+  if (notePath?.startsWith(EXTERNAL_ID_PREFIX)) {
+    const docAbs = notePath.slice(EXTERNAL_ID_PREFIX.length)
+    const cut = Math.max(docAbs.lastIndexOf('/'), docAbs.lastIndexOf('\\'))
+    const docDir = cut >= 0 ? docAbs.slice(0, cut) : ''
+    const target = rooted ? decoded : docDir ? `${docDir}/${decoded}` : decoded
+    // Leading separators are implicit in the URL path; keeping them would double the slash.
+    const rel = target.replace(/^[/\\]+/, '').replace(/\/\.\//g, '/')
+    return [`asset://external/${rel.split('/').map(encodeURIComponent).join('/')}?doc=${encodeURIComponent(docAbs)}`]
+  }
   const noteDir = notePath && notePath.includes('/') ? notePath.slice(0, notePath.lastIndexOf('/')) : ''
   const tries: Array<string | null> = rooted
     ? [normalizeVaultPath(decoded)]
@@ -260,6 +273,8 @@ export type ImageSource =
 export function imageSourceOf(url: string | null | undefined): ImageSource | null {
   const u = (url ?? '').trim()
   if (!u) return null
+  // External-doc assets have no vault path to copy or reveal.
+  if (/^asset:\/\/external\//i.test(u)) return null
   if (/^asset:/i.test(u)) {
     const rel = assetPathFromUrl(u)
     return rel ? { kind: 'vault', rel } : null

@@ -2,6 +2,7 @@ import type { InboxItem, NoteDoc, NoteEntry, Project, SysInfo, VaultInfo } from 
 import type { DayRef } from '../../../shared/journal'
 import { draftForEditor } from '../../../shared/autosave'
 import { isTitleSyncPath } from '../../../shared/title-sync'
+import { isExternalId } from '../../../shared/external'
 import type { Prefs } from '../theme'
 import type { MenuState, Scope, Selection, Tab, TabGroup } from './types'
 import TabBar from './TabBar'
@@ -289,12 +290,14 @@ export default function Center({
                   onDraft={handleDraft}
                   onFlush={() => void flushAll()}
                   onRename={(t) => {
-                    if (doc) renameNote(doc.id, t)
+                    if (doc && !isExternalId(doc.id)) renameNote(doc.id, t)
                   }}
                   renameHint={
-                    prefs.nameFromTitle && sel?.origin === 'note' && doc && isTitleSyncPath(doc.path)
-                      ? 'Click to rename — renames the file'
-                      : 'Click to rename (display title only, file untouched)'
+                    doc && isExternalId(doc.id)
+                      ? 'External file — edits save in place'
+                      : prefs.nameFromTitle && sel?.origin === 'note' && doc && isTitleSyncPath(doc.path)
+                        ? 'Click to rename — renames the file'
+                        : 'Click to rename (display title only, file untouched)'
                   }
                   onEditorBlur={onEditorBlur}
                   notify={notify}
@@ -310,7 +313,11 @@ export default function Center({
                     : {})}
                   focusEnd={focusEnd}
                   onMore={(x, y) => setMenu({ x, y, target: { kind: 'open-note' } })}
-                  {...(sel?.origin === 'note' && doc && !doc.path.startsWith('inbox/') && !doc.path.startsWith('daily/')
+                  {...(sel?.origin === 'note' &&
+                  doc &&
+                  !isExternalId(doc.id) &&
+                  !doc.path.startsWith('inbox/') &&
+                  !doc.path.startsWith('daily/')
                     ? {
                         onSetTags: (t: string[]) => void setNoteTags(t),
                         onTagClick: (t: string) => {

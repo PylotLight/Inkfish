@@ -51,6 +51,14 @@ describe('imageCandidates', () => {
   test('spaces and case are kept through encoding', () => {
     expect(imageCandidates('Pics/My Shot.PNG')).toEqual(['asset://vault/Pics/My%20Shot.PNG'])
   })
+  test('external docs resolve beside the opened file through the external asset host', () => {
+    expect(imageCandidates('img/a.png', 'ext:/Users/me/docs/note.md')).toEqual([
+      'asset://external/Users/me/docs/img/a.png?doc=%2FUsers%2Fme%2Fdocs%2Fnote.md'
+    ])
+    expect(imageCandidates('./a b.png', 'ext:/Users/me/docs/note.md')[0]).toBe(
+      'asset://external/Users/me/docs/a%20b.png?doc=%2FUsers%2Fme%2Fdocs%2Fnote.md'
+    )
+  })
 })
 
 describe('asset protocol paths', () => {

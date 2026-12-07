@@ -5,6 +5,7 @@ import { plain } from '../text'
 import { dirOf, type MoveItem } from '../../../shared/note-move'
 import { createAutosave, type Autosave } from '../../../shared/autosave'
 import { titleFromMarkdown } from '../../../shared/title-sync'
+import { isExternalId, externalIdForPath } from '../../../shared/external'
 import { isPopKey } from '../../../shared/mini-window'
 import { popOutTitle } from '../../../shared/mini-window-tear'
 import type { Prefs } from '../theme'
@@ -176,7 +177,7 @@ export function useNoteWorkspace(input: NoteWorkspaceInput) {
       if (origin === 'note') {
         // New notes land next to the note you're in (Obsidian "same folder as current file").
         const p = tabsRef.current.find((t) => t.id === id)?.path ?? allNotesRef.current.find((n) => n.id === id)?.path
-        if (p && !p.startsWith('inbox/') && !p.startsWith('daily/')) setTargetDir(dirOf(p))
+        if (!isExternalId(id) && p && !p.startsWith('inbox/') && !p.startsWith('daily/')) setTargetDir(dirOf(p))
         // Cache-first: tab switches are instant; refresh in background.
         const cached = docsCacheRef.current[id]
         if (cached) setDoc(cached)
@@ -308,11 +309,15 @@ export function useNoteWorkspace(input: NoteWorkspaceInput) {
       // would strip the capture's metadata, so only vault notes autosave.
       if (selRef.current?.origin === 'note') {
         autosave.schedule(id, markdown)
-        if (!baseTitlesRef.current.has(id)) {
-          const saved = docsCacheRef.current[id]?.markdown ?? (docRef.current?.id === id ? docRef.current.markdown : '')
-          baseTitlesRef.current.set(id, titleFromMarkdown(saved))
+        // External docs are not vault notes: no title→filename sync, no tag/title bookkeeping.
+        if (!isExternalId(id)) {
+          if (!baseTitlesRef.current.has(id)) {
+            const saved =
+              docsCacheRef.current[id]?.markdown ?? (docRef.current?.id === id ? docRef.current.markdown : '')
+            baseTitlesRef.current.set(id, titleFromMarkdown(saved))
+          }
+          titleSync.schedule(id, markdown)
         }
-        titleSync.schedule(id, markdown)
       }
     },
     [liftDraft, autosave, titleSync, baseTitlesRef, renamedAliasRef]
@@ -615,6 +620,11 @@ export function useNoteWorkspace(input: NoteWorkspaceInput) {
       let changed = false
       const next: Tab[] = []
       for (const t of prev) {
+        // External docs are not in the vault index; they live until closed.
+        if (isExternalId(t.id)) {
+          next.push(t)
+          continue
+        }
         const byIdMatch = byId.get(t.id)
         if (byIdMatch) {
           if (byIdMatch.path !== t.path) {
@@ -758,6 +768,14 @@ export function useNoteWorkspace(input: NoteWorkspaceInput) {
       void openToday()
     })
   }, [openToday])
+
+  // OS / CLI / second instance handed us a markdown file: open it as a temp tab.
+  useEffect(() => {
+    return window.api.onOpenExternal((path) => {
+      setScope('notes')
+      openEntry(externalIdForPath(path), 'note', true)
+    })
+  }, [openEntry, setScope])
 
   const {
     flushBeforeFileOp,

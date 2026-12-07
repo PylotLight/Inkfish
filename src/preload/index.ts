@@ -236,6 +236,12 @@ const api = {
     ipcRenderer.on('inkfish:open-today', fn)
     return () => ipcRenderer.removeListener('inkfish:open-today', fn)
   },
+  /** A markdown file was opened from the OS / CLI / second instance (absolute path). */
+  onOpenExternal: (cb: (path: string) => void): (() => void) => {
+    const fn = (_e: unknown, path: string): void => cb(path)
+    ipcRenderer.on('inkfish:open-external', fn)
+    return () => ipcRenderer.removeListener('inkfish:open-external', fn)
+  },
   // --- inkfish ---
   vault: {
     info: (): Promise<VaultInfo> => ipcRenderer.invoke('vault:info'),

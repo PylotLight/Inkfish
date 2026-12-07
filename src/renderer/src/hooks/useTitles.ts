@@ -15,6 +15,7 @@ import {
 } from '../../../shared/title-sync'
 import type { Prefs } from '../theme'
 import type { Selection } from '../shell/types'
+import { isExternalId } from '../../../shared/external'
 
 export interface TitlesInput {
   prefs: Prefs
@@ -97,7 +98,7 @@ export function useTitles(input: TitlesInput) {
     const d = docRef.current
     if (!prefs.nameFromTitle || !openDocId || !d || d.id !== openDocId) return
     const override = titles[d.id]?.trim()
-    if (!override || !isTitleSyncPath(d.path) || !isUntitledName(stemOf(d.path))) return
+    if (!override || isExternalId(d.id) || !isTitleSyncPath(d.path) || !isUntitledName(stemOf(d.path))) return
     renameNoteFileRef
       .current(d.id, d.path, override, {
         baseAfter: titleFromMarkdown(draftsRef.current[d.id] ?? d.markdown)
@@ -106,7 +107,7 @@ export function useTitles(input: TitlesInput) {
   }, [openDocId, titles, prefs.nameFromTitle, docRef, draftsRef])
   /** The debounced title→filename check (see shared/title-sync for the rule). */
   titleSyncRunRef.current = (id: string, markdown: string): void => {
-    if (!prefsRef.current.nameFromTitle) return
+    if (!prefsRef.current.nameFromTitle || isExternalId(id)) return
     if (titleRenamingRef.current.has(id)) {
       // A rename is landing — look again once it has.
       titleSync.schedule(id, markdown)

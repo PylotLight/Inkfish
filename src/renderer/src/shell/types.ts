@@ -1,4 +1,5 @@
 import type { KindFilter, TreeTarget } from '../views/FolderTree'
+import { isExternalId } from '../../../shared/external'
 
 export type Selection = { id: string; origin: 'inbox' | 'note' } | null
 export type Scope = 'home' | 'notes' | 'inbox' | 'journal'
@@ -64,6 +65,8 @@ export function loadTabs(): TabSession {
             ...(typeof t.group === 'string' && t.group ? { group: t.group } : {})
           }))
           .filter((t) => t.pinned || t.edited)
+          // External docs live only for the session (their path allowlist dies with the process).
+          .filter((t) => !isExternalId(t.id))
           .slice(0, 30)
       : []
     const rawGroups = Array.isArray(data.groups) ? data.groups : []

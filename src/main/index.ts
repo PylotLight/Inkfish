@@ -35,6 +35,8 @@ import { startVaultWatch, stopVaultWatch, rescanVaultFromDisk } from './watch'
 import { closeDb } from './db'
 import { createShutdown } from '../shared/stability'
 import { createQuitFlush } from '../shared/autosave'
+import { isExternalDocPath } from '../shared/external'
+import { allowExternalFile } from './external'
 import { startSync, stopSync, appendSyncLog } from './sync'
 import { initializeUpdates, registerUpdateIpc } from './updates'
 import { shutdownManagedLfm } from './llama-managed'
@@ -66,6 +68,33 @@ app.commandLine.appendSwitch(
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 }
+
+// --- external markdown files (Open with Inkfish / CLI / Open…) -----------------
+// Paths that arrived before the main window existed (macOS `open-file` fires early).
+const pendingExternal: string[] = []
+
+/** Markdown file paths in an argv, ignoring flags and the executable itself. */
+function externalFilesFromArgv(argv: readonly string[]): string[] {
+  return argv.filter((a) => typeof a === 'string' && !a.startsWith('-') && isExternalDocPath(a))
+}
+
+/** Allow + show an external doc in the main window (queued until it exists). */
+function openExternalFile(raw: string): void {
+  const abs = allowExternalFile(raw)
+  if (!abs) return
+  if (!getMainWindow()) {
+    pendingExternal.push(abs)
+    return
+  }
+  showWindow()
+  sendToMain('inkfish:open-external', abs)
+}
+
+// macOS delivers file associations here (before ready for a cold launch).
+app.on('open-file', (event, path) => {
+  event.preventDefault()
+  openExternalFile(path)
+})
 
 function initVault(): void {
   try {
@@ -158,6 +187,9 @@ app
     registerAssetProtocol()
     createWindow()
     createPopover()
+    // Files that arrived before the window existed (cold launch from Finder / CLI).
+    for (const p of pendingExternal.splice(0)) sendToMain('inkfish:open-external', p)
+    for (const p of externalFilesFromArgv(process.argv)) openExternalFile(p)
     // Release notifications from the GitHub releases feed (first check ~30 s after launch).
     initializeUpdates()
     // Tray (unless turned off in Settings → Menu bar) + menu-bar-only Dock mode.
@@ -198,7 +230,11 @@ app
     app.quit()
   })
 
-app.on('second-instance', () => showWindow())
+app.on('second-instance', (_event, argv) => {
+  showWindow()
+  // Windows/Linux deliver a file association as argv; macOS uses `open-file`.
+  for (const p of externalFilesFromArgv(argv)) openExternalFile(p)
+})
 
 // On macOS the app stays alive in the tray after the window closes.
 app.on('window-all-closed', () => {
