@@ -2,8 +2,8 @@ name: release
 
 # Triggered by pushing a version tag (v*), e.g. `bun run release --push`.
 # Builds the artifacts, publishes a GitHub release with generated notes,
-# then updates the Homebrew cask in this repo (it doubles as the tap), then
-# publishes the bunx/npx launcher to npm (gated by the NPM_PUBLISH repo variable).
+# then updates the Homebrew cask in the shared tap (PylotLight/homebrew-tap),
+# then publishes the bunx/npx launcher to npm (gated by NPM_PUBLISH).
 #
 # Pre-release tags (anything with a '-', e.g. v0.2.15-beta.1 from `release.ts --pre`)
 # are test builds: GitHub pre-release (never "latest"), notes say so. The Homebrew
@@ -169,10 +169,10 @@ jobs:
           make_latest: ${{ steps.notes.outputs.pre == 'true' && 'false' || 'legacy' }}
           fail_on_unmatched_files: true
 
-  # This repo doubles as the Homebrew tap (brew taps any repo with a Casks/
-  # dir via `brew tap pylotlight/inkfish <url>`). The job updates
-  # Casks/inkfish.rb on main with the built-in GITHUB_TOKEN — no extra
-  # secrets. Token pushes don't re-trigger workflows, so no loop.
+  # The cask lives in the shared tap (PylotLight/homebrew-tap, tapped as
+  # `pylotlight/tap`); scripts/update-tap.ts clones it with
+  # HOMEBREW_TAP_TOKEN, commits `inkfish X.Y.Z` and pushes. Like before, this
+  # runs for pre-releases too, so brew users get the test build.
   homebrew:
     name: 'Inkfish · Release · homebrew cask · ${{ github.ref_name }}'
     needs: release
@@ -180,8 +180,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: main
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -202,24 +200,13 @@ jobs:
             echo "sha256_arm=$(shasum -a 256 "dist/Inkfish-${version}-mac-arm64.zip" | cut -d ' ' -f 1)"
           } >> "$GITHUB_OUTPUT"
 
-      - name: render cask
+      - name: update homebrew tap cask
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
-          bun scripts/render-cask.ts \
+          bun scripts/update-tap.ts \
             --version "${{ steps.meta.outputs.version }}" \
-            --sha256-arm "${{ steps.meta.outputs.sha256_arm }}" \
-            --out Casks/inkfish.rb
-
-      - name: commit and push cask update
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks/inkfish.rb
-          if git diff --cached --quiet; then
-            echo "cask already up to date"
-          else
-            git commit -m "chore(tap): inkfish ${{ steps.meta.outputs.version }}"
-            git push
-          fi
+            --sha256-arm64 "${{ steps.meta.outputs.sha256_arm }}"
 
   # bunx/npx launcher (packages/cli -> @pylotlight/inkfish on npm), published only after the GitHub
   # release + cask bump above succeeded. GitHub-hosted on purpose: npm trusted publishing (OIDC, no

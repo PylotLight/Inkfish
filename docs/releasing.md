@@ -60,8 +60,8 @@ Desktop, end to end (android is just the tag → APK → GitHub release, see
    - builds macOS artifacts (`zip` + `dmg`, Apple silicon / arm64 only) on
      `macos-15`, or the self-hosted Mac named by the `INKFISH_MAC_RUNNER` repo variable
    - generates release notes with git-cliff and publishes the GitHub release
-   - renders the Homebrew cask (version + sha256) and commits it to
-     `Casks/inkfish.rb` on main — see below
+   - updates the Homebrew cask (version + sha256) in the shared tap —
+     see below
    - publishes the bunx/npx launcher `@pylotlight/inkfish` to npm (dry run
      until `NPM_PUBLISH` is set) — see below
 
@@ -74,29 +74,22 @@ Changelog grouping lives in `cliff.toml`: `feat` → Added, `fix` → Fixed,
 else lands in Other. Commits with a `!` (`feat!: ...`) get a **breaking**
 marker and make the suggested bump major.
 
-## Homebrew tap (this repo — no setup)
+## Homebrew tap (shared `PylotLight/homebrew-tap`)
 
-A Homebrew tap is just a git repo with a `Casks/` directory, so this repo
-doubles as the tap: `Casks/inkfish.rb` lives on main, and the release
-workflow re-renders it from `Casks/inkfish.rb.tmpl` (via
-`scripts/render-cask.ts`) and commits it back with the built-in
-`GITHUB_TOKEN` — no second repo, no access tokens, nothing to set up. Token
-pushes don't re-trigger workflows, so the tap commit can't start a loop, and
-its `chore(tap):` message is excluded from the changelog by `cliff.toml`.
+The cask lives in the shared tap repo, `PylotLight/homebrew-tap` (tapped as
+`pylotlight/tap`, also home to other apps). The release workflow renders
+`Casks/inkfish.rb` from `Casks/inkfish.rb.tmpl` (via
+`scripts/render-cask.ts`) and pushes it to the tap with
+`scripts/update-tap.ts`, which uses the `HOMEBREW_TAP_TOKEN` repo secret
+(scoped to the tap repo); without the token it only reports the would-be
+update. This repo no longer carries `Casks/inkfish.rb` — only its template.
 
 Users install with:
 
 ```bash
-brew tap pylotlight/inkfish https://github.com/PylotLight/Inkfish.git
+brew tap pylotlight/tap
 brew install --cask inkfish
 ```
-
-(The full URL is needed because the repo isn't named `homebrew-*`; without an
-explicit URL `brew tap` would look for `PylotLight/homebrew-inkfish`.)
-
-One caveat: the workflow pushes the cask commit straight to main. If you ever
-turn on branch protection for main, either allow GitHub Actions to bypass it
-or the `homebrew` job needs a PAT — the rest of the release is unaffected.
 
 ## npm launcher (`bunx @pylotlight/inkfish`)
 

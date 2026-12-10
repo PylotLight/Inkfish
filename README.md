@@ -18,7 +18,7 @@ Apple silicon Macs only, macOS 12 or newer.
 **Homebrew**
 
 ```bash
-brew tap pylotlight/inkfish https://github.com/PylotLight/Inkfish.git
+brew tap pylotlight/tap
 brew install --cask inkfish
 ```
 
