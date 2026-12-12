@@ -102,10 +102,16 @@ jobs:
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         run: |
           set -o pipefail
+          # security(1) only, no openssl: modern OpenSSL cannot read the legacy
+          # p12 algorithms, and the runner's openssl version varies.
           printf %s "$CSC_LINK" | base64 -D > "$RUNNER_TEMP/signing.p12"
-          openssl pkcs12 -in "$RUNNER_TEMP/signing.p12" -nokeys -clcerts -passin pass:"$CSC_KEY_PASSWORD" 2>/dev/null | openssl x509 -outform PEM -out "$RUNNER_TEMP/signing.pem"
+          KC="$RUNNER_TEMP/signing-ci.keychain-db"
+          security create-keychain -p ci-signing "$KC"
+          security import "$RUNNER_TEMP/signing.p12" -k "$KC" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign -A
+          security find-certificate -a -p -c "Lochy Local Code Signing" "$KC" > "$RUNNER_TEMP/signing.pem"
           security add-trusted-cert -p codeSign "$RUNNER_TEMP/signing.pem"
-          security find-identity -v -p codesigning | grep -F "Lochy Local Code Signing" >/dev/null || { echo "::error::signing identity is not valid after the trust step"; exit 1; }
+          security find-identity -v -p codesigning "$KC" | grep -F "Lochy Local Code Signing" >/dev/null || { echo "::error::signing identity is not valid after the trust step"; exit 1; }
+          security delete-keychain "$KC"
           rm -f "$RUNNER_TEMP/signing.p12" "$RUNNER_TEMP/signing.pem"
 
       # Signed with the stable self-signed local identity from CSC_* secrets
