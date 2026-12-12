@@ -93,9 +93,10 @@ jobs:
       - run: bun run build
 
       # The self-signed identity is untrusted by default and electron-builder
-      # skips untrusted identities; trust it for codeSign on this runner (user
-      # domain) so the package step signs. On a self-hosted Mac this is a no-op
-      # re-trust of the same cert.
+      # skips untrusted identities; trust it for codeSign on this runner so the
+      # package step signs. User domain first, watch-dogged (headless it can
+      # block on an authorization prompt that never comes), then sudo
+      # admin-domain fallback. On a self-hosted Mac the re-trust is a no-op.
       - name: trust the signing identity for code signing
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -107,9 +108,20 @@ jobs:
           printf %s "$CSC_LINK" | base64 -D > "$RUNNER_TEMP/signing.p12"
           KC="$RUNNER_TEMP/signing-ci.keychain-db"
           security create-keychain -p ci-signing "$KC"
+          security unlock-keychain -p ci-signing "$KC"
           security import "$RUNNER_TEMP/signing.p12" -k "$KC" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign -A
           security find-certificate -a -p -c "Lochy Local Code Signing" "$KC" > "$RUNNER_TEMP/signing.pem"
-          security add-trusted-cert -p codeSign "$RUNNER_TEMP/signing.pem"
+          security add-trusted-cert -p codeSign "$RUNNER_TEMP/signing.pem" &
+          cert_pid=$!
+          ( sleep 60; kill "$cert_pid" 2>/dev/null ) &
+          watchdog_pid=$!
+          cert_rc=0
+          wait "$cert_pid" || cert_rc=$?
+          kill "$watchdog_pid" 2>/dev/null || true
+          if [ "$cert_rc" -ne 0 ]; then
+            echo "user-domain trust failed or timed out; falling back to sudo admin-domain trust"
+            sudo security add-trusted-cert -d -p codeSign "$RUNNER_TEMP/signing.pem"
+          fi
           security find-identity -v -p codesigning "$KC" | grep -F "Lochy Local Code Signing" >/dev/null || { echo "::error::signing identity is not valid after the trust step"; exit 1; }
           security delete-keychain "$KC"
           rm -f "$RUNNER_TEMP/signing.p12" "$RUNNER_TEMP/signing.pem"
