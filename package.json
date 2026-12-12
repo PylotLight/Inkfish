@@ -70,6 +70,7 @@
       "node_modules/onnxruntime-node/bin/napi-v6/darwin/arm64/**"
     ],
     "mac": {
+      "identity": "Lochy Local Code Signing",
       "icon": "build/icon.icns",
       "category": "public.app-category.productivity",
       "hardenedRuntime": true,
