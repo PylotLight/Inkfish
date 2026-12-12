@@ -92,8 +92,8 @@ jobs:
       # Contents/Resources/bin/inkfish-stt via build.mac.extraResources.
       - run: bun run build
 
-      # Unsigned on macOS unless CSC_* secrets are configured — see
-      # docs/releasing.md ("Code signing"). Brew casks work either way.
+      # Signed with the stable self-signed local identity from CSC_* secrets
+      # (not notarized) — see docs/releasing.md ("Code signing").
       - name: package
         run: bun run dist:ci -- ${{ matrix.target }}
 

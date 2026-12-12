@@ -105,22 +105,28 @@ does a dry run (`npm publish --dry-run`) and warns. One-time setup (first
 manual publish, trusted publisher on npmjs.com, the variable):
 [packages/cli/DEVELOPING.md](../packages/cli/DEVELOPING.md#publishing).
 
-## Code signing (optional, later)
+## Code signing
 
-Artifacts ship unsigned for now: macOS Gatekeeper quarantines the download, and
-on recent macOS (26/Tahoe especially) the first open can show
-"“Inkfish” is damaged and can’t be opened" instead of the usual unsigned-app
-warning. It means unsigned + quarantined, not a corrupt build. Workaround:
-click Cancel, then `xattr -cr /Applications/Inkfish.app` and open again
-(right-click → Open on first launch). Homebrew deprecated and then removed
-its `--no-quarantine` flag (v5/v6), so manual `xattr` is now the only path.
+Artifacts are signed with a stable, self-signed identity ("Lochy Local Code
+Signing") supplied via the `CSC_LINK` / `CSC_KEY_PASSWORD` secrets, which
+electron-builder picks up automatically (the `mac` target already sets
+`hardenedRuntime` + entitlements in `package.json` /
+`build/entitlements.mac.plist`). The stable identity is the point: keychain
+items (e.g. Electron `safeStorage`) stay valid across updates instead of
+re-prompting on every rebuild.
 
-To sign and notarize later, add these secrets and electron-builder picks them
-up automatically — no workflow changes needed (the `mac` target already sets
-`hardenedRuntime` + entitlements in `package.json` / `build/entitlements.mac.plist`):
+It is not notarized and carries no Apple trust, so Gatekeeper still
+quarantines downloads: on recent macOS (26/Tahoe especially) the first open
+of a quarantined copy can show "“Inkfish” is damaged and can't be opened"
+instead of the usual warning. It means untrusted + quarantined, not a
+corrupt build. Workaround: click Cancel, then `xattr -cr
+/Applications/Inkfish.app` and open again (right-click → Open on first
+launch). Homebrew deprecated and then removed its `--no-quarantine` flag
+(v5/v6), so manual `xattr` is the only path for quarantined copies; brew
+installs themselves are not quarantined.
 
-- `CSC_LINK` (base64 Developer ID Application cert), `CSC_KEY_PASSWORD`
-- `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID`
-
-Until then, don't submit the cask to the core
-`homebrew-cask` repo; the personal tap is the right home for unsigned builds.
+To move to a paid Developer ID cert later, replace the `CSC_*` secret values
+(base64 `.p12` + password) and add the notarization secrets `APPLE_ID`,
+`APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` — no workflow changes needed.
+Until then, don't submit the cask to the core `homebrew-cask` repo; the
+personal tap is the right home for these builds.
