@@ -1,0 +1,219 @@
+namespace fishkit_ui
+
+priv enum SampleMsg { Click, Close, Field { change: ui.FieldChange } }
+
+test "fishkit_ui rail and shelf geometry stay bounded across window sizes" {
+    assert rail_width(false, 220.0) == RAIL_COLLAPSED_W
+    assert rail_width(true, 100.0) == RAIL_WIDTH_MIN
+    assert rail_width(true, 500.0) == RAIL_WIDTH_MAX
+    assert rail_width(true, 240.0) == 240.0
+
+    let r = content_rect(1100.0, 760.0, 220.0, SHELF_OPEN_W)
+    assert r.x == 220.0 && r.y == TOOLBAR_HEIGHT && r.w == 616.0 && r.h == 708.0
+}
+
+test "fishkit_ui borderless SF Symbol controls and settings rows render in FakeShell" {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.new<SampleMsg>(800.0, 480.0)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(0u32, mut sh, ui.OutlineText {}) { _s, mut v =>
+        v.col("root", ui.Box.fill().with_pad_all(8.0).with_gap(6.0)) { mut v =>
+            v.row("bar", ui.Box.row(4.0).with_size(.Fill, .Hug)) { mut v =>
+                symbol_button(mut v, "back", "arrow.left", "Back", .Muted, false, .Dark, .Click)
+                symbol_button(mut v, "shield", "shield.fill", "Shield", .Accent, true, .Dark, .Click)
+                mini_symbol_button(mut v, "close", "xmark", "Close", .Muted, .Dark, .Close)
+                rail_icon_tile(mut v, "tile", "globe", "S", true, "Surffish", true, .Dark, .Click)
+            }
+            hairline(mut v, "hr", .Dark)
+            section_label(mut v, "sec", "SETTINGS", .Dark)
+            list_row(mut v, "r0", "star", "Bookmark Page", "", false, false, false, .Dark, .Click)
+            setting_row(mut v, "sr0", "Window Glass", "Native macOS Liquid Glass backdrop.", "Liquid Glass", true, false, .Dark, .Click)
+            body_label(mut v, "b1", "Zero borders, pure Liquid Glass.", .Dark)
+        }
+    }
+    assert scene.node_count() > 14u64
+}
+
+test "site favicon monogram strips www and keys off the registrable host" {
+    assert badge_host("www.github.com") == "github.com"
+    assert badge_host("WWW.Example.COM") == "Example.COM"
+    assert badge_host("duckduckgo.com") == "duckduckgo.com"
+    assert badge_host("www.com") == "com"
+    assert site_monogram("www.github.com") == "G"
+    assert site_monogram("duckduckgo.com") == "D"
+    assert site_monogram("news.ycombinator.com") == "N"
+    assert site_monogram("www.bbc.co.uk") == "B"
+    assert site_monogram("") == "S"
+    // Badge hue keys off the stripped host too, so www/non-www agree.
+    assert site_badge_color("www.github.com") == site_badge_color("github.com")
+    assert fnv1a_hash("WWW.GitHub.COM.") == fnv1a_hash("www.github.com")
+    assert fnv1a_hash("") == 0u64
+}
+
+test "tab monogram and truncation helpers handle ascii and empty titles" {
+    assert tab_monogram("GitHub", 0u64) == "G"
+    assert tab_monogram("lagoon", 1u64) == "L"
+    assert tab_monogram("", 2u64) == "3"
+    assert truncate_label("Short", 20u64) == "Short"
+    assert truncate_label("A very long browser tab title here", 12u64).ends_with("…")
+}
+
+test "sidebar and shelf width animation steps smoothly and snaps near target" {
+    let w = step_width_anim(56.0, 220.0, 0.25)
+    assert w > 90.0 && w < 105.0
+    assert step_width_anim(219.7, 220.0, 0.25) == 220.0
+    assert step_width_anim(220.0, 56.0, 0.25) < 185.0
+}
+
+test "step_width_anim_dt snaps within 0.35 pt of target" {
+    assert step_width_anim_dt(219.7, 220.0, 0.016, 18.0) == 220.0
+    assert step_width_anim_dt(220.3, 220.0, 0.016, 18.0) == 220.0
+    assert step_width_anim_dt(56.35, 56.0, 0.016, 18.0) == 56.0
+}
+
+test "step_width_anim_dt converges monotonically in both directions" {
+    let up = 56.0
+    let i = 0u64
+    while i < 60u64 {
+        let next_up = step_width_anim_dt(up, 220.0, 0.016, 18.0)
+        assert next_up >= up && next_up <= 220.0
+        up = next_up
+        i += 1u64
+    }
+    assert up == 220.0
+
+    let down = 220.0
+    let j = 0u64
+    while j < 60u64 {
+        let next_down = step_width_anim_dt(down, 56.0, 0.016, 18.0)
+        assert next_down <= down && next_down >= 56.0
+        down = next_down
+        j += 1u64
+    }
+    assert down == 56.0
+}
+
+test "step_width_anim_dt is framerate independent" {
+    let one_step = step_width_anim_dt(56.0, 220.0, 0.016, 18.0)
+    let half_step = step_width_anim_dt(56.0, 220.0, 0.008, 18.0)
+    let two_steps = step_width_anim_dt(half_step, 220.0, 0.008, 18.0)
+    let diff = one_step - two_steps
+    let adiff = if diff < 0.0 { -diff } else { diff }
+    assert adiff < 0.5
+}
+
+test "step_width_anim_dt clamps extreme dt_s values" {
+    assert step_width_anim_dt(56.0, 220.0, 0.0, 18.0) == step_width_anim_dt(56.0, 220.0, 0.001, 18.0)
+    assert step_width_anim_dt(56.0, 220.0, 1.0, 18.0) == step_width_anim_dt(56.0, 220.0, 0.050, 18.0)
+}
+
+test "glass_knobs maps all four GlassMaterial modes accurately" {
+    let reg = glass_knobs(glass_material_from_u32(0u32), .Dark)
+    assert reg.glass_opacity == 1.0 && reg.frost_opacity == 0.0
+    assert reg.style == ui.GlassStyle.Regular && reg.appearance == ui.GlassAppearance.Dark
+
+    let clr = glass_knobs(glass_material_from_u32(1u32), .Light)
+    assert clr.glass_opacity == 1.0 && clr.frost_opacity == 0.0
+    assert clr.style == ui.GlassStyle.Clear && clr.appearance == ui.GlassAppearance.Light
+
+    let fr = glass_knobs(glass_material_from_u32(2u32), .Dark)
+    assert fr.glass_opacity == 0.0 && fr.frost_opacity == 1.0
+
+    let op = glass_knobs(glass_material_from_u32(3u32), .Dark)
+    assert op.glass_opacity == 0.0 && op.frost_opacity == 0.0
+}
+
+test "GlassShellState handles hover peek hysteresis and width animation" {
+    let s = GlassShellState.new(false, 240.0, 0u32)
+    assert s.left_w() == RAIL_COLLAPSED_W
+    assert s.right_w() == CONTENT_INSET
+
+    assert s.on_hover_move(20i32, 100u64)
+    assert s.rail_expanded
+    assert !s.on_hover_move(400i32, 1_000_000_000u64)
+    assert s.rail_expanded
+    assert !s.tick_hover_collapse(1_050_000_000u64, false)
+    assert !s.tick_hover_collapse(1_200_000_000u64, true)
+    assert s.tick_hover_collapse(1_200_000_000u64, false)
+    assert !s.rail_expanded
+
+    s.toggle_rail()
+    assert s.rail_pinned && s.rail_expanded
+    s.toggle_shelf()
+    let (changed, still) = s.step_anim(2_000_000_000u64)
+    assert changed && still
+    assert s.left_w() > RAIL_COLLAPSED_W && s.right_w() > CONTENT_INSET
+}
+
+priv struct SampleShellState {
+    host_field: ui.TextField
+    port_field: ui.TextField
+}
+
+priv fn sample_draw_topbar(mut v: ui.View<SampleMsg>) {
+    topbar_frame(mut v) { mut v =>
+        v.spacer("gap", .Fill, .Hug)
+        pill_button(mut v, "pb0", "Connect", .Primary, .Compact, false, .Dark, .Click)
+        pill_button(mut v, "pb1", "Stop", .Danger, .Regular, false, .Dark, .Close)
+    }
+}
+
+priv fn sample_draw_settings(s: SampleShellState, mut v: ui.View<SampleMsg>) {
+    settings_frame(mut v, .Dark, |mut v| {
+        compact_section_label(mut v, "nav_hdr", "SECTIONS", .Dark)
+        compact_row(mut v, "nav_0", "gearshape", "General", "OK", true, false, false, .Dark, .Click)
+    }, |mut v| {
+        status_banner(mut v, "bn", "checkmark.circle.fill", "Connected", "nas · 127.0.0.1:1088", "0 active", .Accent, .Compact, .Dark)
+        text_input(mut v, "in_c", "Host", s.host_field, .Fill, .Compact, .Dark, |move c| SampleMsg.Field { change: move c })
+        text_input(mut v, "in_r", "Port", s.port_field, .Fill, .Regular, .Dark, |move c| SampleMsg.Field { change: move c })
+        monogram_badge(mut v, "mb", "F", ui.Color.from_rgb(0x3b82f6u32, 0.9), ui.Color.from_rgb(0xffffffu32, 1.0), 20.0)
+    })
+}
+
+priv fn sample_draw_inspector(mut v: ui.View<SampleMsg>) {
+    inspector_frame(mut v, SHELF_OPEN_W, |mut v| {
+        segment_text_tab(mut v, "st0", "Info", true, .Dark, .Click)
+        segment_text_tab(mut v, "st1", "More", false, .Dark, .Click)
+    }, |mut v| {
+        compact_row(mut v, "ir0", "network", "Direct", "On", false, true, false, .Dark, .Click)
+        hairline(mut v, "ihr", .Dark)
+        pill_button(mut v, "ipb", "Save", .Secondary, .Compact, true, .Dark, .Click)
+    })
+}
+
+priv fn sample_shell_draw(s: SampleShellState, mut v: ui.View<SampleMsg>) {
+    v.col("root", ui.Box.fill()) { mut v =>
+        sample_draw_topbar(mut v)
+        v.row("ws", ui.Box.fill()) { mut v =>
+            v.col("stage", ui.Box.fill()) { mut v =>
+                sample_draw_settings(s, mut v)
+            }
+            sample_draw_inspector(mut v)
+        }
+    }
+}
+
+test "extracted components and shell frames render cleanly in FakeShell" {
+    let hf = ui.TextField {}
+    hf.set("nas")
+    let pf = ui.TextField {}
+    pf.set("1088")
+    let st = SampleShellState { host_field: move hf, port_field: move pf }
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.new<SampleMsg>(1100.0, 760.0)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(st, mut sh, ui.OutlineText {}, sample_shell_draw)
+    assert scene.node_count() > 24u64
+}
+
+test "GlassShellState.poll_wait_ms paces animations at 16ms and sleeps when idle" {
+    let s = GlassShellState.new(false, 220.0, 0u32)
+    assert s.poll_wait_ms(false, true) == 16u64
+    assert s.poll_wait_ms(true, false) == 16u64
+    assert s.poll_wait_ms(false, false) == 30_000u64
+    assert s.poll_wait_ms(false, false, 5_000u64) == 5_000u64
+    // Hover-leave countdown active -> 25 ms
+    let _ = s.on_hover_move(10i32, 1_000_000_000u64)
+    let _ = s.on_hover_move(500i32, 1_100_000_000u64)
+    assert s.poll_wait_ms(false, false) == 25u64
+}
