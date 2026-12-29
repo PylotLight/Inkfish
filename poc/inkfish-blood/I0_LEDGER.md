@@ -170,7 +170,7 @@ via edit_document"*).
 | ---- | ---- |
 | `apps/mac/package.blood` | `inkfish_mac` entry; deps `ui` / `ui.tokens` / `ui.doc` / `ui.authority` + `inkfish_core` and vendored `fishkit_ui` by path; `ffi` links `panel.m` (AppKit) |
 | `apps/mac/panel.m` | NSOpenPanel / NSSavePanel bridges (`inkfish_open_file` / `inkfish_save_file` / `inkfish_open_folder`), UTF-8-in / `[u8]`-out per Surffish `PageHost.m`'s `fishCopyUTF8` convention |
-| `apps/mac/main.blood` | `AppState` (registry + session + command registry + a doc→pane cache), `Msg`, `impl ui.App<Msg>` (pure `on` queues; `drain_route_msgs` applies effects), `workbench_draw` (mode rail via `fishkit_ui.segment_text_tab`, per-mode tab strip, the shared-document editor, a status line, a `ui.kit.dialog` palette), the editor edit helpers, the file actions, and the hand-rolled window loop (`poll_window` → `route_event` → `drain_route_msgs` → `step_host_with` → `present`) |
+| `apps/mac/main.blood` | `AppState` (registry + session + command registry + doc→pane caches for the editor and the preview), `Msg`, `impl ui.App<Msg>` (pure `on` queues; `drain_route_msgs` applies effects and then `invalidate`s the scene so state-only changes redraw), `workbench_draw` (mode rail via `fishkit_ui.segment_text_tab`, per-mode tab strip, the shared-document editor, an optional preview split — a second `editor_in` over the SAME book through its own pane — a status line, and a `ui.kit.dialog` palette), the editor edit helpers, the file actions, and the hand-rolled window loop (`poll_window` → `route_event` → `drain_route_msgs` → `step_host_with` → `present`) |
 | `apps/mac/app_tests.blood` | 3 headless tests: render, mode-switch preservation, keystroke capture → commit |
 | `workspace.blood` / `build.sh` | `apps/mac` added to the members; `build` implemented (`blood check` + `blood build --release` over the member package, then a minimal `.app` Info.plist) |
 
@@ -198,7 +198,7 @@ via edit_document"*).
 | ----- | ------ |
 | `bash build.sh build` | **ok** — `inkfish_mac.main` → `out/Inkfish.app/Contents/MacOS/Inkfish` |
 | `bash build.sh test` | **39/39 passed** (16 executed fresh, 23 cached) — adds 3 `inkfish_mac` tests |
-| Workbench render (headless) | editor field declares at the computed key path `root/body/editor_slot/doc` and renders the seeded scratch (**308 bytes**); the mode tab, commands button and rail row are controls; the a11y tree is non-empty |
+| Workbench render (headless) | editor field declares at the computed key path `root/body/editor_slot/doc` and renders the seeded scratch (**308 bytes**); the mode tab, commands button and rail row are controls; the a11y tree is non-empty; with the preview split on, a SECOND `editor_in` (`root/body/editor_slot/preview`) over the same book renders too |
 | Keystroke capture | `.Commit` / `.Backspace` / `.Left` on the focused editor become `EditorText` / `EditorBackspace` / `EditorMoveLeft`, queue through `on`, and commit (the doc goes dirty) |
 | Mode-switch preservation | edit a Notes doc → dirty; switch to Live (empty layout) and back → the tab and its dirty text survive (each mode's layout + the registry's book persist) |
 | Live window | runs 5+ min at **~41 MB RSS**, empty stderr; the window is 1180×760 (CGWindowList) |

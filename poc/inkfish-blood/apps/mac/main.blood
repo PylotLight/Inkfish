@@ -73,6 +73,11 @@ struct AppState {
     active_pane: ui.authority.Owner
     /// Which doc `active_pane` belongs to; 0 = no pane mounted.
     active_pane_doc: u64
+    /// doc id -> the preview pane: a SECOND view of the same book (the split
+    /// projection), with its own selection/scroll — per-view state over one buffer.
+    preview_panes: Vec<(u64, ui.authority.Owner)>
+    preview_pane: ui.authority.Owner
+    preview_pane_doc: u64
     next_pane: u64
     palette_open: bool
     palette_ix: u64
@@ -92,6 +97,9 @@ pub fn AppState.new(host: u64) -> AppState {
         panes: Vec.new<(u64, ui.authority.Owner)>()
         active_pane: ui.authority.Owner { key: 0u64, gen: 0u64 }
         active_pane_doc: 0u64
+        preview_panes: Vec.new<(u64, ui.authority.Owner)>()
+        preview_pane: ui.authority.Owner { key: 0u64, gen: 0u64 }
+        preview_pane_doc: 0u64
         next_pane: 1u64
         palette_open: false
         palette_ix: 0u64
@@ -206,6 +214,47 @@ priv fn ensure_active_pane(mut s: AppState) {
         s.panes.push((doc, owner))
         s.active_pane = owner
         s.active_pane_doc = doc
+    }
+}
+
+/// Mount (or reuse) the preview pane — a SECOND view of the active doc's book, so
+/// the split shows one buffer through two independent selection/scroll projections.
+priv fn ensure_preview_pane(mut s: AppState) {
+    let layout = inkfish_core.SessionState.layout(s.session, s.session.mode)
+    let want = layout.split_preview
+    if !want {
+        s.preview_pane_doc = 0u64
+        return
+    }
+    let doc = active_doc(s)
+    if doc == 0u64 {
+        s.preview_pane_doc = 0u64
+        return
+    }
+    let i = rec_index(s, doc)
+    if i == std.u64.MAX {
+        s.preview_pane_doc = 0u64
+        return
+    }
+    if s.preview_pane_doc == doc && s.reg.records[i].book.pane_live(s.preview_pane) {
+        return
+    }
+    let cached = s.preview_panes.len()
+    for k in 0..cached {
+        let (d, owner) = s.preview_panes[k]
+        if d == doc && s.reg.records[i].book.pane_live(owner) {
+            s.preview_pane = owner
+            s.preview_pane_doc = doc
+            return
+        }
+    }
+    let key = ui.key("preview-${s.next_pane}")
+    s.next_pane += 1u64
+    let mounted = s.reg.mount_view(doc, key, WIN)
+    if mounted is .Some(owner) {
+        s.preview_panes.push((doc, owner))
+        s.preview_pane = owner
+        s.preview_pane_doc = doc
     }
 }
 
@@ -641,6 +690,12 @@ priv fn drain_route_msgs(mut s: AppState, mut scene: ui.Scene<Msg>) needs { Pane
         handle(mut s, pending[i].clone(), mut scene)
     }
     ensure_active_pane(mut s)
+    ensure_preview_pane(mut s)
+    // Messages mutate app state the scene cannot see (mode/tab/preview switches
+    // set no FrameKind of their own); force one rebuild so the window redraws.
+    if n > 0u64 {
+        scene.invalidate()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -688,6 +743,7 @@ priv fn workbench_draw(s: AppState, mut v: ui.View<Msg>) {
             v.col("editor_slot", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 draw_tabstrip(s, mut v)
                 draw_editor(s, mut v)
+                draw_preview(s, mut v)
             }
         }
         draw_status(s, mut v)
@@ -760,6 +816,23 @@ priv fn draw_editor(s: AppState, mut v: ui.View<Msg>) {
     let title = doc_title(rec)
     v.editor_in("doc", title, .Fill, .Fill, ui.Font.body(), s.reg.records[i].book, s.active_pane)
     v.on_input_masked(editor_mask(), { move ev => editor_input_reply(ev) })
+}
+
+/// The split preview: a SECOND `editor_in` over the SAME book through the preview
+/// pane — one buffer, two independent selection/scroll projections. Display-only
+/// (the main editor is the focused writer); it makes "two views, one undo" and
+/// per-view state visible, and gives the palette's Toggle Preview something real.
+priv fn draw_preview(s: AppState, mut v: ui.View<Msg>) {
+    let layout = inkfish_core.SessionState.layout(s.session, s.session.mode)
+    if !layout.split_preview { return }
+    let doc = active_doc(s)
+    let i = if doc != 0u64 { rec_index(s, doc) } else { std.u64.MAX }
+    if i == std.u64.MAX || !s.reg.records[i].book.pane_live(s.preview_pane) || s.preview_pane_doc != doc {
+        return
+    }
+    let t = theme()
+    fishkit_ui.section_label(mut v, "preview_head", "Preview — same buffer, own view", t)
+    v.editor_in("preview", "Preview", .Fill, .Fill, ui.Font.body(), s.reg.records[i].book, s.preview_pane)
 }
 
 priv fn draw_status(s: AppState, mut v: ui.View<Msg>) {

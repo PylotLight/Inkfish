@@ -72,6 +72,17 @@ test "the workbench draws: rail, tabs, editor and status all declare" {
     assert w.control(rail_row) is Option.Some(_)
     // The whole workbench is exposed to accessibility.
     assert w.a11y_count() > 0u64
+
+    // The preview split mounts a SECOND view of the same book (per-view state),
+    // so the palette's Toggle Preview is a real projection, not a dead button.
+    s.session.notes.split_preview = true
+    ensure_preview_pane(mut s)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, workbench_draw)
+    let preview_field = ui.key("root").child("body").child("editor_slot").child("preview")
+    assert w.control(preview_field) is Option.Some(_)
+    let preview_text = read_field_text(w, preview_field)
+    assert preview_text.len() > 0u64
 }
 
 test "mode switch keeps the seeded tab and its dirty text across modes" {
