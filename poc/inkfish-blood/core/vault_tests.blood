@@ -1,0 +1,252 @@
+/// L2 vault tests: the tree, the manifest, the copied-vault BYTE/HASH round
+/// trip, rename + link rewriting (the rename/link gate), backlinks, tags and
+/// search. MemFs for I/O — no disk, no window.
+namespace inkfish_core
+
+/// A synthetic vault: nested notes, a wikilink, a relative link, hidden and
+/// non-Markdown files the manifest/tree must exclude.
+priv fn seed_vault() needs { std.sys.Fs } {
+    let _ = write_file_atomic("/v/index.md", "# Index\n\nSee [[notes/b]] and [b](notes/b.md).\n")
+    let _ = write_file_atomic("/v/notes/b.md", "# B\n\nBack to [[index]].\n")
+    let _ = write_file_atomic("/v/notes/deep/c.md", "# C\n\n#secret-tag\n")
+    let _ = write_file_atomic("/v/.obsidian/config.json", "{}")
+    let _ = write_file_atomic("/v/notes/draft.txt", "not markdown")
+}
+
+test "vault_scan: tree shows dirs + markdown, skips hidden and other files" {
+    provide { std.sys.MemFs } {
+        seed_vault()
+        let nodes = vault_scan("/v")
+        let rels = Vec.new<str>()
+        let dirs = 0u64
+        for node in nodes {
+            rels.push(node.rel.clone())
+            if node.is_dir { dirs += 1u64 }
+        }
+        // Dirs are shown; .obsidian, draft.txt are not.
+        let dump = std.text.with_capacity(128)
+        for node in nodes { std.text.push(mut dump, std.text.concat(node.rel, if node.is_dir { "/" } else { "" })) }
+        let _ = dbg("scan rels = ${dump}")
+        assert dirs >= 2u64
+        assert rels_has(rels, "notes")
+        assert rels_has(rels, "notes/b.md")
+        assert rels_has(rels, "notes/deep/c.md")
+        assert !rels_has(rels, ".obsidian")
+        assert !rels_has(rels, "notes/draft.txt")
+        assert !rels_has(rels, ".obsidian/config.json")
+    }
+}
+
+priv fn rels_has(rels: Vec<str>, want: str) -> bool {
+    for r in rels {
+        if r == want { return true }
+    }
+    return false
+}
+
+test "vault_scan: nested rels carry the folder path and depth" {
+    provide { std.sys.MemFs } {
+        seed_vault()
+        let nodes = vault_scan("/v")
+        let saw_deep = false
+        for node in nodes {
+            if node.rel == "notes/deep/c.md" {
+                saw_deep = true
+                assert node.depth == 3u64
+                assert node.name == "c.md"
+            }
+        }
+        assert saw_deep
+    }
+}
+
+test "the v1 manifest contains only allowed vault files" {
+    provide { std.sys.MemFs } {
+        seed_vault()
+        let m = vault_manifest("/v")
+        // Exactly the three markdown files — no config, no .txt, no hidden.
+        assert m.entries.len() == 3u64
+        let saw_b = false
+        let saw_c = false
+        let saw_index = false
+        for e in m.entries {
+            if e.rel == "notes/b.md" { saw_b = true; assert e.bytes > 0u64; assert e.fingerprint != 0u64 }
+            if e.rel == "notes/deep/c.md" { saw_c = true }
+            if e.rel == "index.md" { saw_index = true }
+            assert e.rel.ends_with(".md")
+        }
+        assert saw_b && saw_c && saw_index
+    }
+}
+
+test "copied vault byte/hash round-trip: deliberate copy creates a new note, original untouched" {
+    provide { std.sys.MemFs } {
+        seed_vault()
+        let src_fp = write_file_atomic("/outside/note.md", "# Copied\n\nbyte-exact content ✓\n") ?? 0u64
+        let rel = vault_copy_in("/outside/note.md", "/v")
+        assert rel is .Some("note.md")
+        let .Some(rel2) = rel else { return }
+        // Byte round-trip: the copy reads back identical.
+        let copied = std.sys.Fs.read_text(std.path.join("/v", rel2)) catch {
+            std.sys.IoError => ""
+            std.Malformed => ""
+        }
+        let original = std.sys.Fs.read_text("/outside/note.md") catch {
+            std.sys.IoError => ""
+            std.Malformed => ""
+        }
+        assert copied == original
+        // Hash round-trip: the CONTENT hashes match (the stat fingerprint
+        // mixes inode/mtime, so copies of identical bytes differ there).
+        assert content_hash(copied) == content_hash(original)
+        assert fingerprint_of(std.path.join("/v", rel2)) != 0u64
+        assert src_fp != 0u64
+        // Original untouched: still exactly where it was.
+        assert std.sys.Fs.exists("/outside/note.md") ?? false
+        // A second copy collides → "note 2.md", first still intact.
+        let rel3 = vault_copy_in("/outside/note.md", "/v")
+        assert rel3 is .Some("note 2.md")
+        let m = vault_manifest("/v")
+        assert m.entries.len() == 5u64
+    }
+}
+
+test "vault_unique_rel and vault_rename move files and keep rels honest" {
+    provide { std.sys.MemFs } {
+        seed_vault()
+        assert vault_unique_rel("/v", "index.md") == "index 2.md"
+        assert vault_unique_rel("/v", "fresh.md") == "fresh.md"
+        let new_rel = vault_rename("/v", "notes/b.md", "notes/bee.md")
+        assert new_rel is .Some("notes/bee.md")
+        assert !(std.sys.Fs.exists("/v/notes/b.md") ?? true)
+        let moved = std.sys.Fs.read_text("/v/notes/bee.md") catch {
+            std.sys.IoError => ""
+            std.Malformed => ""
+        }
+        assert moved.contains("Back to [[index]]")
+        // Rename into a new folder creates the folder.
+        let nested = vault_rename("/v", "index.md", "archive/index.md")
+        assert nested is .Some("archive/index.md")
+        let m = vault_manifest("/v")
+        assert m.entries.len() == 3u64
+    }
+}
+
+test "external edit policy: unchanged is a no-op, clean reloads, dirty conflicts" {
+    assert external_decision(500u64, 500u64, false) is .Unchanged
+    assert external_decision(500u64, 500u64, true) is .Unchanged
+    assert external_decision(500u64, 700u64, false) is .Reload
+    assert external_decision(500u64, 700u64, true) is .Conflict
+}
+
+test "links_in extracts wikilinks, aliases, relative and remote links" {
+    let doc = "see [[b]], [[b|the B]], [deep](notes/deep/c.md) and [site](https://x.io/y).\n"
+    let refs = links_in(doc)
+    assert refs.len() == 4u64
+    assert refs[0].target == "b" && refs[0].alias.len() == 0u64 && !refs[0].remote
+    assert refs[1].target == "b" && refs[1].alias == "the B"
+    assert refs[2].target == "notes/deep/c.md" && !refs[2].remote
+    assert refs[3].remote && refs[3].target == "https://x.io/y"
+}
+
+test "link_resolve: exact, extension-less wikilinks, case-insensitive, basename" {
+    let rels = Vec.new<str>()
+    rels.push("index.md")
+    rels.push("notes/b.md")
+    rels.push("Notes/DEEP/c.md")
+    assert link_resolve(rels, "index.md") is .Some("index.md")
+    assert link_resolve(rels, "notes/b") is .Some("notes/b.md")
+    assert link_resolve(rels, "NOTES/B.md") is .Some("notes/b.md")
+    assert link_resolve(rels, "c.md") is .Some("Notes/DEEP/c.md")
+    assert link_resolve(rels, "missing") is .None
+}
+
+test "rename/link gate: links_rewrite rewrites wikilinks and relative links, keeps remote" {
+    let doc = "to [[b]] and [[b|the B]] and [x](notes/b.md) but [site](https://x.io) stays.\n"
+    let out = links_rewrite(doc, "notes/b.md", "notes/bee.md")
+    assert out.contains("[[notes/bee.md]]")
+    assert out.contains("[[notes/bee.md|the B]]")
+    assert out.contains("[x](notes/bee.md)")
+    assert out.contains("[site](https://x.io)")
+    assert !out.contains("[[b]]")
+    // Unrelated references are untouched.
+    let other = links_rewrite("see [[index]] only", "notes/b.md", "notes/bee.md")
+    assert other == "see [[index]] only"
+}
+
+test "rename/link gate: links_rewrite_vault updates every document that references the note" {
+    provide { std.sys.MemFs } {
+        seed_vault()
+        let changed = links_rewrite_vault("/v", "notes/b.md", "notes/bee.md")
+        assert changed == 1u64 // only index.md references it
+        let idx = std.sys.Fs.read_text("/v/index.md") catch {
+            std.sys.IoError => ""
+            std.Malformed => ""
+        }
+        assert idx.contains("[[notes/bee.md]]")
+        assert idx.contains("[b](notes/bee.md)")
+        assert !idx.contains("[[notes/b]]")
+        let _ = vault_rename("/v", "notes/b.md", "notes/bee.md")
+    }
+}
+
+test "backlinks_in lists the documents that reference a target" {
+    let docs = Vec.new<(str, str)>()
+    docs.push(("index.md", "See [[notes/b]] and [[index]]."))
+    docs.push(("notes/b.md", "Back to [[index]]."))
+    docs.push(("lonely.md", "No links here."))
+    let bl = backlinks_in(docs, "index.md")
+    // index.md self-references ([[index]]) and notes/b.md links it: 2 backlinks.
+    assert bl.len() == 2u64
+    assert bl[0] == "index.md" && bl[1] == "notes/b.md"
+    let bl2 = backlinks_in(docs, "notes/b.md")
+    assert bl2.len() == 1u64 && bl2[0] == "index.md"
+}
+
+test "tags_in: frontmatter tags plus inline tags, code fences excluded" {
+    let doc = "---\ntags: [alpha, beta]\n---\ngamma #inline-tag here\n\n```sh\n# not-a-tag\n```\n"
+    let tags = tags_in(doc)
+    assert tags.len() == 3u64
+    assert tags[0] == "alpha" && tags[1] == "beta" && tags[2] == "inline-tag"
+}
+
+test "tag_index groups documents by tag" {
+    let docs = Vec.new<(str, str)>()
+    docs.push(("a.md", "#tag shared"))
+    docs.push(("b.md", "#tag shared and #other"))
+    let idx = tag_index(docs)
+    assert idx.len() == 2u64
+    assert idx[0].0 == "tag" && idx[0].1.len() == 2u64
+    assert idx[1].0 == "other" && idx[1].1.len() == 1u64
+}
+
+test "search_docs: case-insensitive, capped, with line numbers and snippets" {
+    let docs = Vec.new<(str, str)>()
+    docs.push(("a.md", "first line\nThe MATCH here\nthird"))
+    docs.push(("b.md", "nothing\nmatch again"))
+    let hits = search_docs(docs, "match", 10u64)
+    assert hits.len() == 2u64
+    assert hits[0].rel == "a.md" && hits[0].line == 1u64 && hits[0].snippet.contains("MATCH")
+    assert hits[1].rel == "b.md" && hits[1].line == 1u64
+    // The cap holds.
+    let capped = search_docs(docs, "match", 1u64)
+    assert capped.len() == 1u64
+    // Empty query hits nothing.
+    assert search_docs(docs, "", 10u64).len() == 0u64
+}
+
+test "vault_corpus reads every markdown file as (rel, text)" {
+    provide { std.sys.MemFs } {
+        seed_vault()
+        let corpus = vault_corpus("/v")
+        assert corpus.len() == 3u64
+        let saw_index = false
+        for (rel, text) in corpus {
+            if rel == "index.md" {
+                saw_index = true
+                assert text.contains("[[notes/b]]")
+            }
+        }
+        assert saw_index
+    }
+}

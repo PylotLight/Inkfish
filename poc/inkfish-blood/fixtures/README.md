@@ -20,5 +20,9 @@ Planned sets:
 - `autosave/` — 400 ms debounce, flush-on-quit, conflict/diff3 cases.
   Oracle: the `src/shared/autosave.ts` contract and quit/autosave tests.
 
-Status: placeholder. I0 records the oracle inventory in `I0_LEDGER.md`;
-capture scripts arrive with I2 (vault) and I4 (sync vectors).
+Status: `vault/` landed with the L2 gate (synthetic Markdown vault: frontmatter,
+wikilinks + backlinks, relative links, tasks, quotes, a fenced block, tables,
+Obsidian + markdown images, hidden `.obsidian/` and a non-Markdown file the
+tree/manifest must exclude — the same shape `core/vault_tests.blood` seeds in
+MemFs). `sync/`, `editor/` and `autosave/` remain placeholders; capture scripts
+arrive with I4 (sync vectors).

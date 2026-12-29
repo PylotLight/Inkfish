@@ -1,0 +1,179 @@
+/// Safe autosave — a synchronous port of the `src/shared/autosave.ts` contract
+/// (design §5 L2 "safe autosave"; fixtures README: "400 ms debounce,
+/// flush-on-quit, conflict/diff3 cases"). Per document:
+///
+///  - `schedule` keeps ONLY the newest text and (re)starts the debounce clock;
+///  - text already known to be on disk is skipped (no churn on no-op edits);
+///  - a save never clears dirtiness under newer text: `note_saved` drops the
+///    pending entry only when it matches what landed (a newer pending survives);
+///  - a failed write keeps its text pending (the caller retries on the next
+///    due tick) so nothing is silently lost;
+///  - `rename` carries pending text and the on-disk baseline to the new id.
+///
+/// The app drives the clock: it `schedule`s on every committed edit and calls
+/// `due`/`flush_all` from the window loop (debounce) and once more before quit
+/// (flush-on-quit). Writes are synchronous, so "saves never overlap" holds by
+/// construction — an older write can never land after a newer one.
+namespace inkfish_core
+
+pub const AUTOSAVE_DEBOUNCE_MS: u64 = 400u64
+
+pub struct PendingSave {
+    pub id: u64
+    /// The NEWEST text queued for this document.
+    pub text: str
+    /// The text this queue was based on (for a future merge; "" when unknown).
+    pub base: str
+    /// `now_ms` when this text was scheduled (the debounce clock).
+    pub scheduled_ms: u64
+}
+
+pub struct AutoSaver {
+    pub pending: Vec<PendingSave>
+    /// id → text known to be on disk (loaded or saved).
+    pub on_disk: Vec<(u64, str)>
+    /// Completed saves (a measurement counter for the ledger).
+    pub writes: u64
+}
+
+pub fn AutoSaver.new() -> AutoSaver {
+    AutoSaver { pending: Vec.new<PendingSave>(), on_disk: Vec.new<(u64, str)>(), writes: 0u64 }
+}
+
+pub fn AutoSaver.on_disk_of(a: view AutoSaver, id: u64) -> Option<str> {
+    for (did, text) in a.on_disk {
+        if did == id { return .Some(text.clone()) }
+    }
+    return .None
+}
+
+pub fn AutoSaver.pending_of(a: view AutoSaver, id: u64) -> Option<str> {
+    for p in a.pending {
+        if p.id == id { return .Some(p.text.clone()) }
+    }
+    return .None
+}
+
+/// Queue the newest local text for `id`; written when `due` says so (or on
+/// flush). Replaces any older pending text — only the newest is kept.
+pub fn AutoSaver.schedule(mut a: AutoSaver, id: u64, move text: str, now_ms: u64) {
+    let base = AutoSaver.on_disk_of(a, id) ?? ""
+    let replaced = false
+    let n = a.pending.len()
+    for i in 0..n {
+        if a.pending[i].id == id {
+            a.pending[i].text = text.clone()
+            a.pending[i].base = base.clone()
+            a.pending[i].scheduled_ms = now_ms
+            replaced = true
+        }
+    }
+    if !replaced {
+        a.pending.push(PendingSave { id, text, base, scheduled_ms: now_ms })
+    }
+}
+
+/// Ids whose pending text has aged past the debounce. Pendings equal to the
+/// on-disk text are dropped first (no churn). Pure: the caller performs the
+/// writes (synchronously) and reports each with `note_saved`.
+pub fn AutoSaver.due(mut a: AutoSaver, now_ms: u64, debounce_ms: u64) -> Vec<u64> {
+    let np = a.pending.len()
+    let out = Vec.with_capacity<u64>(np)
+    let kept = Vec.with_capacity<PendingSave>(np)
+    for i in 0..np {
+        let p = a.pending[i]
+        let on_disk_now = false
+        for (did, dtxt) in a.on_disk {
+            if did == p.id && dtxt == p.text { on_disk_now = true }
+        }
+        if on_disk_now { continue } // already on disk — skip, no churn
+        if now_ms >= p.scheduled_ms + debounce_ms { out.push(p.id) }
+        kept.push(p.clone())
+    }
+    a.pending = kept
+    return out
+}
+
+/// Every pending id, debounce ignored (tab switch, new note, blur, quit).
+pub fn AutoSaver.flush_all(a: view AutoSaver) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(a.pending.len())
+    for p in a.pending { out.push(p.id) }
+    return out
+}
+
+/// The newest pending text for `id` (what a due/flush write must use), or
+/// `.None` when nothing is pending.
+pub fn AutoSaver.take_write(a: view AutoSaver, id: u64) -> Option<str> {
+    return AutoSaver.pending_of(a, id)
+}
+
+/// A save landed: record `text` as on-disk and drop the pending entry ONLY
+/// when it is the text that landed (a newer pending survives — the dirty
+/// race). `writes` counts completed saves.
+pub fn AutoSaver.note_saved(mut a: AutoSaver, id: u64, move text: str) {
+    let np = a.pending.len()
+    let old = a.pending
+    let kept = Vec.with_capacity<PendingSave>(np)
+    for p in move old {
+        if p.id == id && p.text == text { continue } // this save landed
+        kept.push(p)
+    }
+    a.pending = kept
+    let found = false
+    let nd = a.on_disk.len()
+    for i in 0..nd {
+        if a.on_disk[i].0 == id {
+            a.on_disk[i].1 = text.clone()
+            found = true
+        }
+    }
+    if !found { a.on_disk.push((id, text)) }
+    a.writes += 1u64
+}
+
+/// Drop `id`'s pending text without writing (another window owns the newer
+/// text, or the document closed).
+pub fn AutoSaver.cancel(mut a: AutoSaver, id: u64) {
+    let np = a.pending.len()
+    let old = a.pending
+    let kept = Vec.with_capacity<PendingSave>(np)
+    for p in move old {
+        if p.id != id { kept.push(p) }
+    }
+    a.pending = kept
+}
+
+/// A save/rename moved the document: carry pending text and the on-disk
+/// baseline to the new id (pending is always re-queued there — text that
+/// missed its save while a rename was in flight must not sit unsaved).
+pub fn AutoSaver.rename(mut a: AutoSaver, from: u64, to: u64) {
+    if from == to { return }
+    let has_pending = AutoSaver.pending_of(a, from) is .Some(_)
+    let text = AutoSaver.pending_of(a, from) ?? ""
+    let disk = AutoSaver.on_disk_of(a, from) ?? ""
+    let has_disk = AutoSaver.on_disk_of(a, from) is .Some(_)
+    a.cancel(from)
+    // Carry the baseline: drop `from`, give `to` the carried text.
+    let od = a.on_disk.len()
+    let kept = Vec.with_capacity<(u64, str)>(od)
+    for i in 0..od {
+        let (did, dtxt) = a.on_disk[i]
+        if did == from { continue }
+        if did == to {
+            kept.push((to, disk.clone()))
+        } else {
+            kept.push((did, dtxt.clone()))
+        }
+    }
+    a.on_disk = kept
+    // Pending text is always re-scheduled at the new id.
+    if has_pending {
+        a.pending.push(PendingSave { id: to, text, base: disk.clone(), scheduled_ms: 0u64 })
+    }
+    if has_disk && AutoSaver.on_disk_of(a, to) is .None { a.on_disk.push((to, disk)) }
+}
+
+/// Anything queued? (Flush-on-quit / status "saving…" gate.)
+pub fn AutoSaver.busy(a: view AutoSaver) -> bool {
+    return a.pending.len() > 0u64
+}

@@ -56,6 +56,16 @@ enum Msg {
     EditorUndo
     EditorRedo
     EditorSelectAll
+    OpenLink { target: str }
+    OpenVault
+    VaultRefresh
+    VaultOpenFile { rel: str }
+    SearchToggle
+    SearchChanged { change: ui.FieldChange }
+    SearchHitOpen { ix: u64 }
+    RenameActive
+    CaptureDaily
+    CaptureInbox
     Noop
 }
 
@@ -86,6 +96,23 @@ struct AppState {
     route_msgs: Vec<Msg>
     /// Initial directory for the file panels.
     panel_dir: str
+    /// L2: the vault root ("" = none) and its tree cache (rebuilt on open,
+    /// rename, capture and refresh — never a Live search cache).
+    vault_root: str
+    vault_nodes: Vec<inkfish_core.VaultNode>
+    /// L2: vault search (the rail's query field + hits over the corpus).
+    search_field: ui.TextField
+    search_query: str
+    search_hits: Vec<inkfish_core.SearchHit>
+    search_open: bool
+    /// L2: safe autosave (400 ms debounce, flush-on-quit) and the active doc's
+    /// current text. The scene's Decl is the only text read path at 0.0.26, so
+    /// `active_text` is refreshed from it every loop tick (one frame of lag on
+    /// the preview — measured, not hidden).
+    saver: inkfish_core.AutoSaver
+    active_text: str
+    /// Throttle for the external-edit check (wall-clock ms).
+    last_ext_check_ms: u64
 }
 
 pub fn AppState.new(host: u64) -> AppState {
@@ -106,6 +133,15 @@ pub fn AppState.new(host: u64) -> AppState {
         status: ""
         route_msgs: Vec.new<Msg>()
         panel_dir: ""
+        vault_root: ""
+        vault_nodes: Vec.new<inkfish_core.VaultNode>()
+        search_field: ui.TextField {}
+        search_query: ""
+        search_hits: Vec.new<inkfish_core.SearchHit>()
+        search_open: false
+        saver: inkfish_core.AutoSaver.new()
+        active_text: ""
+        last_ext_check_ms: 0u64
     }
     // Seed one scratch buffer so the window opens with real content to edit.
     let id = s.reg.open_scratch(WELCOME.clone())
@@ -219,9 +255,11 @@ priv fn ensure_active_pane(mut s: AppState) {
 
 /// Mount (or reuse) the preview pane — a SECOND view of the active doc's book, so
 /// the split shows one buffer through two independent selection/scroll projections.
+/// Notes mode renders the book as Markdown instead (draw_markdown_preview), so no
+/// pane is mounted there.
 priv fn ensure_preview_pane(mut s: AppState) {
     let layout = inkfish_core.SessionState.layout(s.session, s.session.mode)
-    let want = layout.split_preview
+    let want = layout.split_preview && !(s.session.mode is .Notes)
     if !want {
         s.preview_pane_doc = 0u64
         return
@@ -516,10 +554,276 @@ priv fn save_active(mut s: AppState, mut scene: ui.Scene<Msg>, as_new: bool) nee
 }
 
 // ---------------------------------------------------------------------------
+// L2: vault, search, capture, autosave and the external-edit guard
+// ---------------------------------------------------------------------------
+
+/// Wall-clock milliseconds (the autosave debounce + tick throttle clock).
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    let ms = ns / 1_000_000i64
+    if ms < 0i64 { return 0u64 }
+    return ms.to_u64()
+}
+
+/// Rebuild the vault tree cache from the vault root ("" clears it).
+priv fn vault_refresh(mut s: AppState) needs { std.sys.Fs } {
+    if s.vault_root.is_empty() {
+        s.vault_nodes = Vec.new<inkfish_core.VaultNode>()
+        return
+    }
+    s.vault_nodes = inkfish_core.vault_scan(s.vault_root)
+}
+
+/// Recompute search hits over the vault corpus (capped; pure core scan).
+priv fn search_refresh(mut s: AppState) needs { std.sys.Fs } {
+    s.search_hits = Vec.new<inkfish_core.SearchHit>()
+    if s.vault_root.is_empty() || s.search_query.len() == 0u64 { return }
+    let corpus = inkfish_core.vault_corpus(s.vault_root)
+    s.search_hits = inkfish_core.search_docs(corpus, s.search_query, 50u64)
+}
+
+/// Pick a folder as the vault root: trust it, register it for classification
+/// ("path alias into vault routed as Notes"), and scan its tree.
+priv fn open_vault_folder(mut s: AppState) needs { Panels, std.sys.Fs } {
+    let picked = panel_open_folder(s.panel_dir)
+    if picked.is_empty() { return }
+    s.vault_root = picked.clone()
+    s.session.trust(picked.clone())
+    let already = false
+    for r in s.session.vault_roots {
+        if std.text.cmp(r, picked) == std.Ordering.Equal { already = true }
+    }
+    if !already { s.session.vault_roots.push(picked) }
+    vault_refresh(mut s)
+    s.panel_dir = s.vault_root.clone()
+    s.status = "Vault: ${s.vault_root} (${s.vault_nodes.len()} entries)"
+}
+
+/// Rename the active document (the rename/link gate): move the file, rewrite
+/// every reference across the vault, and repoint the registry record.
+priv fn rename_active(mut s: AppState) needs { Panels, std.sys.Fs } {
+    let doc = active_doc(s)
+    if doc == 0u64 {
+        s.status = "Nothing to rename."
+        return
+    }
+    let i = rec_index(s, doc)
+    if i == std.u64.MAX { return }
+    let old_path = s.reg.records[i].identity.path
+    if old_path.is_empty() {
+        s.status = "Scratch buffers have no path — Save As instead."
+        return
+    }
+    let old_rel = inkfish_core.kind_rel(s.reg.records[i].identity.kind)
+    let in_vault = old_rel.len() > 0u64 && !s.vault_root.is_empty()
+        && inkfish_core.path_is_under(old_path, s.vault_root)
+    let picked = panel_save_file(s.panel_dir, doc_title(s.reg.records[i]))
+    if picked.is_empty() { return }
+    let new_name = std.path.file_name(picked) catch { std.NotFound => picked }
+    let old_parent = std.path.parent_in(std.path.host_flavor(), old_path) catch { std.NotFound => "" }
+    if in_vault {
+        let root_norm = std.path.normalize(s.vault_root)
+        let new_rel = if old_parent.is_empty() || std.text.cmp(old_parent, root_norm) == std.Ordering.Equal {
+            new_name
+        } else {
+            let prel = inkfish_core.relative_to(old_parent, root_norm)
+            std.text.concat(std.text.concat(prel, "/"), new_name)
+        }
+        let moved = inkfish_core.vault_rename(s.vault_root, old_rel, new_rel)
+        if moved is .None {
+            s.status = "Rename failed."
+            return
+        }
+        let changed = inkfish_core.links_rewrite_vault(s.vault_root, old_rel, new_rel)
+        let new_path = std.path.join(s.vault_root, new_rel)
+        let kind = inkfish_core.classify(new_path, s.session.vault_roots, s.session.workspace)
+        s.reg.rename_path(doc, new_path, kind)
+        vault_refresh(mut s)
+        s.status = "Renamed to ${new_rel}; ${changed} doc(s) relinked."
+    } else {
+        let new_path = std.path.join(old_parent, new_name)
+        let _ = std.sys.Fs.rename(old_path, new_path) catch { std.sys.IoError => () }
+        let ok = std.sys.Fs.exists(new_path) catch { std.sys.IoError => false }
+        if !ok {
+            s.status = "Rename failed."
+            return
+        }
+        let kind = inkfish_core.classify(new_path, s.session.vault_roots, s.session.workspace)
+        s.reg.rename_path(doc, new_path, kind)
+        s.status = "Renamed to ${new_path}"
+    }
+}
+
+/// Quick capture: append a timestamped bullet to today's day note and open it.
+priv fn capture_daily(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+    if s.vault_root.is_empty() {
+        s.status = "Open a vault first (⌘⇧O)."
+        return
+    }
+    let paths = inkfish_core.capture_paths(s.vault_root)
+    let now = std.time.wall_ns()
+    let rel = inkfish_core.append_daily_entry(paths, now, "capture")
+    if rel is .None {
+        s.status = "Capture failed."
+        return
+    }
+    vault_refresh(mut s)
+    let abs = std.path.join(s.vault_root, rel ?? "")
+    open_path(mut s, abs)
+    s.status = "Captured to ${rel ?? ""}."
+}
+
+/// Inbox capture: a new frontmattered staging note, opened for editing.
+priv fn capture_inbox(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+    if s.vault_root.is_empty() {
+        s.status = "Open a vault first (⌘⇧O)."
+        return
+    }
+    let paths = inkfish_core.capture_paths(s.vault_root)
+    let now = std.time.wall_ns()
+    let rel = inkfish_core.new_inbox_note(paths, now, "Untitled capture", "")
+    if rel is .None {
+        s.status = "Capture failed."
+        return
+    }
+    vault_refresh(mut s)
+    let abs = std.path.join(s.vault_root, rel ?? "")
+    open_path(mut s, abs)
+    s.status = "Inbox note ${rel ?? ""}."
+}
+
+/// A preview link click: resolve against the vault (exact → ci → basename),
+/// open the target, or report a remote/missing link. Remote links are never
+/// fetched (the acceptance matrix's "no automatic remote requests").
+priv fn open_link(mut s: AppState, target: str) needs { std.sys.Fs } {
+    let rels = Vec.new<str>()
+    for node in s.vault_nodes {
+        if !node.is_dir { rels.push(node.rel.clone()) }
+    }
+    let resolved = inkfish_core.link_resolve(rels, target)
+    if resolved is .Some(rel) {
+        let .Some(rel2) = resolved else { return }
+        let abs = std.path.join(s.vault_root, rel2)
+        open_path(mut s, abs)
+        return
+    }
+    if inkfish_core.link_is_remote(target) {
+        s.status = "Remote link (not fetched): ${target}"
+        return
+    }
+    s.status = "No note for ${target} — create it with ⌘N?"
+}
+
+/// The L2 background tick, once per window-loop iteration:
+///  1. refresh `active_text` from the scene's Decl (the only text read path);
+///  2. run the autosave debounce (schedule the dirty active doc, write what's
+///     due — synchronous, so an older write can never land after a newer);
+///  3. check the active doc's disk fingerprint (throttled ~500 ms): a clean
+///     buffer reloads, a dirty buffer keeps its text and reports the conflict.
+/// Returns true when the scene owes a redraw.
+priv fn tick_l2(mut s: AppState, mut scene: ui.Scene<Msg>) -> bool needs { Panels, std.sys.Fs, std.sys.Clock } {
+    let scene_dirty = false
+    // 1. The active doc's rendered text.
+    if scene.control(editor_field()) is .Some(_) {
+        let t = read_field_text(scene, editor_field())
+        if t != s.active_text {
+            s.active_text = t
+        }
+    }
+    let doc = active_doc(s)
+    let i = if doc != 0u64 { rec_index(s, doc) } else { std.u64.MAX }
+    if i == std.u64.MAX { return scene_dirty }
+    let path = s.reg.records[i].identity.path.clone()
+    if path.is_empty() { return scene_dirty }
+    let now = now_ms()
+    // 2. Autosave. Schedule ONLY when the text actually changed (a no-op tick
+    //    must not restart the debounce clock, or nothing would ever be due).
+    if s.reg.is_dirty(doc) {
+        let had = inkfish_core.AutoSaver.pending_of(s.saver, doc)
+        let same = false
+        if had is .Some(h) {
+            if h == s.active_text { same = true }
+        }
+        if had is .None || !same {
+            inkfish_core.AutoSaver.schedule(mut s.saver, doc, s.active_text.clone(), now)
+        }
+    }
+    let due = inkfish_core.AutoSaver.due(mut s.saver, now, inkfish_core.AUTOSAVE_DEBOUNCE_MS)
+    for d in due {
+        if d != doc { continue } // only the active doc's text is readable
+        let text = inkfish_core.AutoSaver.take_write(s.saver, d) ?? ""
+        let written = inkfish_core.write_file_atomic(path, text)
+        if written is .Some(fp) {
+            let .Some(fp2) = written else { continue }
+            inkfish_core.AutoSaver.note_saved(mut s.saver, d, text)
+            let rev_now = s.reg.revision(doc)
+            s.reg.mark_saved(doc, rev_now, fp2)
+            s.reg.set_fingerprint(doc, fp2)
+            s.status = "Autosaved ${path}"
+            scene_dirty = true
+        }
+    }
+    // 3. External-edit guard (throttled).
+    if now >= s.last_ext_check_ms + 500u64 {
+        s.last_ext_check_ms = now
+        let disk_fp = inkfish_core.fingerprint_of(path)
+        let decision = inkfish_core.external_decision(s.reg.records[i].fingerprint, disk_fp, s.reg.is_dirty(doc))
+        match decision {
+            .Reload => {
+                let disk = std.sys.Fs.read_text(path) catch {
+                    std.sys.IoError => ""
+                    std.Malformed => ""
+                }
+                let rev = s.reg.revision(doc)
+                let cur_len = std.bytes.of_str(s.active_text).len()
+                let result = scene.edit_document(mut s.reg.records[i].book, editor_field(), rev,
+                    ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: 0u64, caret: cur_len }, text: disk.clone() })
+                if result is .Some(delta) {
+                    s.reg.mark_saved(doc, delta.rev, disk_fp)
+                    s.reg.set_fingerprint(doc, disk_fp)
+                    let _ = s.reg.position(doc, s.active_pane, delta.rev,
+                        ui.doc.Selection { anchor: 0u64, caret: 0u64 }, 0.0)
+                    s.active_text = disk
+                    s.status = "External edit reloaded."
+                    scene_dirty = true
+                }
+            }
+            .Conflict => {
+                s.status = "External change — kept your edits."
+                scene_dirty = true
+            }
+            _ => ()
+        }
+    }
+    return scene_dirty
+}
+
+/// Flush-on-quit: the pending autosave text (or the live buffer) lands on disk
+/// before the window closes — the oracle's "no unsaved state at quit".
+priv fn flush_autosave_quit(mut s: AppState) needs { std.sys.Fs } {
+    let doc = active_doc(s)
+    let i = if doc != 0u64 { rec_index(s, doc) } else { std.u64.MAX }
+    if i == std.u64.MAX { return }
+    let path = s.reg.records[i].identity.path
+    if path.is_empty() { return }
+    let pending = inkfish_core.AutoSaver.pending_of(s.saver, doc)
+    let has_pending = pending is .Some(_)
+    let text = if has_pending { (pending ?? "").clone() } else { s.active_text.clone() }
+    if !has_pending && !s.reg.is_dirty(doc) { return }
+    let written = inkfish_core.write_file_atomic(path, text)
+    if written is .Some(fp) {
+        let .Some(fp2) = written else { return }
+        let rev_now = s.reg.revision(doc)
+        s.reg.mark_saved(doc, rev_now, fp2)
+        s.reg.set_fingerprint(doc, fp2)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Message handling (effects live here; `ui.App.on` only queues)
 // ---------------------------------------------------------------------------
 
-priv fn handle(mut s: AppState, move msg: Msg, mut scene: ui.Scene<Msg>) needs { Panels, std.sys.Fs } {
+priv fn handle(mut s: AppState, move msg: Msg, mut scene: ui.Scene<Msg>) needs { Panels, std.sys.Fs, std.sys.Clock } {
     match msg {
         .ModeNotes => s.session.mode = .Notes
         .ModeLive => s.session.mode = .Live
@@ -611,6 +915,33 @@ priv fn handle(mut s: AppState, move msg: Msg, mut scene: ui.Scene<Msg>) needs {
             let _ = s.reg.position(active_doc(s), s.active_pane, active_rev(s),
                 ui.doc.Selection { anchor: 0u64, caret: n }, active_scroll(s))
         }
+        .OpenLink { target } => open_link(mut s, target),
+        .OpenVault => open_vault_folder(mut s),
+        .VaultRefresh => {
+            vault_refresh(mut s)
+            s.status = "Vault refreshed."
+        }
+        .VaultOpenFile { rel } => {
+            if s.vault_root.is_empty() { return }
+            let abs = std.path.join(s.vault_root, rel)
+            open_path(mut s, abs)
+        }
+        .SearchToggle => s.search_open = !s.search_open,
+        .SearchChanged { change } => {
+            let _ = ui.TextField.apply_change(mut s.search_field, change)
+            s.search_query = s.search_field.value.clone()
+            search_refresh(mut s)
+        }
+        .SearchHitOpen { ix } => {
+            if ix < s.search_hits.len() {
+                let rel = s.search_hits[ix].rel.clone()
+                let abs = std.path.join(s.vault_root, rel)
+                open_path(mut s, abs)
+            }
+        }
+        .RenameActive => rename_active(mut s),
+        .CaptureDaily => capture_daily(mut s),
+        .CaptureInbox => capture_inbox(mut s),
         .Noop => ()
     }
 }
@@ -628,7 +959,7 @@ priv fn active_scroll(s: AppState) -> f32 {
 }
 
 /// Run the palette command at `ix` (index into the mode's visible commands).
-priv fn run_command(mut s: AppState, mut scene: ui.Scene<Msg>, ix: u64) needs { Panels, std.sys.Fs } {
+priv fn run_command(mut s: AppState, mut scene: ui.Scene<Msg>, ix: u64) needs { Panels, std.sys.Fs, std.sys.Clock } {
     let visible = s.cmds.visible(s.session.mode)
     if ix >= visible.len() { return }
     let id = visible[ix].id
@@ -663,6 +994,16 @@ priv fn run_command(mut s: AppState, mut scene: ui.Scene<Msg>, ix: u64) needs { 
             .Live => s.session.live.split_preview = !s.session.live.split_preview
             .Scratch => s.session.scratch.split_preview = !s.session.scratch.split_preview
         }
+    } else if id == "vault.open" {
+        open_vault_folder(mut s)
+    } else if id == "file.rename" {
+        rename_active(mut s)
+    } else if id == "notes.capture" {
+        capture_daily(mut s)
+    } else if id == "notes.capture_inbox" {
+        capture_inbox(mut s)
+    } else if id == "notes.search" {
+        s.search_open = !s.search_open
     } else if id == "tab.close" {
         let doc = active_doc(s)
         match s.session.mode {
@@ -682,7 +1023,7 @@ priv fn run_command(mut s: AppState, mut scene: ui.Scene<Msg>, ix: u64) needs { 
     }
 }
 
-priv fn drain_route_msgs(mut s: AppState, mut scene: ui.Scene<Msg>) needs { Panels, std.sys.Fs } {
+priv fn drain_route_msgs(mut s: AppState, mut scene: ui.Scene<Msg>) needs { Panels, std.sys.Fs, std.sys.Clock } {
     let pending = s.route_msgs.clone()
     s.route_msgs = Vec.new<Msg>()
     let n = pending.len()
@@ -732,6 +1073,9 @@ priv fn workbench_draw(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 'a' }, cmd, .EditorSelectAll)
         v.key(ui.KeyIn.Char { ch: 'n' }, cmd, .NewScratch)
         v.key(ui.KeyIn.Char { ch: 'P' }, cmd_shift, .OpenPalette)
+        v.key(ui.KeyIn.Char { ch: 'O' }, cmd_shift, .OpenVault)
+        v.key(ui.KeyIn.Char { ch: 'F' }, cmd_shift, .SearchToggle)
+        v.key(ui.KeyIn.Space, cmd_shift, .CaptureDaily)
         v.key(.Escape, ui.Mods {}, .ClosePalette)
         v.key(ui.KeyIn.Char { ch: '1' }, cmd, .ModeNotes)
         v.key(ui.KeyIn.Char { ch: '2' }, cmd, .ModeLive)
@@ -766,6 +1110,9 @@ priv fn draw_rail(s: AppState, mut v: ui.View<Msg>) {
     let t = theme()
     let active = active_doc(s)
     v.col("rail", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill }) { mut v =>
+        if s.session.mode is .Notes {
+            draw_vault_rail(s, mut v)
+        }
         fishkit_ui.section_label(mut v, "rail_head", "Open documents", t)
         let n = s.reg.records.len()
         if n == 0u64 {
@@ -778,6 +1125,59 @@ priv fn draw_rail(s: AppState, mut v: ui.View<Msg>) {
             let label = if dirty { "${title} •" } else { title }
             fishkit_ui.list_row(mut v, "rail_${i}", "doc", label, "", rec.id == active, false, false, t,
                 .SelectTab { doc: rec.id })
+        }
+    }
+}
+
+/// Indentation for a tree row: two spaces per depth level.
+priv fn md_indent(depth: u64) -> str {
+    let out = std.text.with_capacity(16)
+    let k = 0u64
+    while k < depth {
+        std.text.push(mut out, "  ")
+        k += 1u64
+    }
+    return out
+}
+
+/// The Notes rail's vault section: the tree (dirs as quiet labels, Markdown
+/// files as clickable rows), the search box + hits, and a refresh action. The
+/// tree is a read model rebuilt on demand — never a Live search cache.
+priv fn draw_vault_rail(s: AppState, mut v: ui.View<Msg>) {
+    let t = theme()
+    v.col("vault_rail", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        fishkit_ui.section_label(mut v, "vault_head", "Vault", t)
+        if s.vault_root.is_empty() {
+            fishkit_ui.body_label(mut v, "vault_empty", "No vault. Open Vault… (⌘⇧O)", t)
+        } else {
+            fishkit_ui.symbol_button(mut v, "vault_refresh", "arrow.clockwise", "Refresh vault", .Muted, false, t, .VaultRefresh)
+            let n = s.vault_nodes.len()
+            for i in 0..n {
+                let node = s.vault_nodes[i]
+                let label = std.text.concat(md_indent(node.depth), node.name)
+                if node.is_dir {
+                    fishkit_ui.body_label(mut v, "vdir_${i}", label, t)
+                } else {
+                    fishkit_ui.list_row(mut v, "vfile_${i}", "doc", label, "", false, false, false, t,
+                        .VaultOpenFile { rel: node.rel.clone() })
+                }
+            }
+            if s.search_open {
+                fishkit_ui.text_input(mut v, "search_box", "Search vault", s.search_field, .Fill, .Compact, t,
+                    { move ch => .SearchChanged { change: ch } })
+                let hn = s.search_hits.len()
+                if hn == 0u64 && s.search_query.len() > 0u64 {
+                    fishkit_ui.body_label(mut v, "search_empty", "No matches.", t)
+                }
+                for i in 0..hn {
+                    let hit = s.search_hits[i]
+                    let label = fishkit_ui.truncate_label(std.text.concat("${hit.rel}: ", hit.snippet), 60u64)
+                    fishkit_ui.list_row(mut v, "sh_${i}", "magnifyingglass", label, "", false, false, false, t,
+                        .SearchHitOpen { ix: i })
+                }
+            } else {
+                fishkit_ui.symbol_button(mut v, "search_btn", "magnifyingglass", "Search vault", .Muted, false, t, .SearchToggle)
+            }
         }
     }
 }
@@ -818,13 +1218,18 @@ priv fn draw_editor(s: AppState, mut v: ui.View<Msg>) {
     v.on_input_masked(editor_mask(), { move ev => editor_input_reply(ev) })
 }
 
-/// The split preview: a SECOND `editor_in` over the SAME book through the preview
-/// pane — one buffer, two independent selection/scroll projections. Display-only
-/// (the main editor is the focused writer); it makes "two views, one undo" and
-/// per-view state visible, and gives the palette's Toggle Preview something real.
+/// The split preview. Notes mode renders the active book's Markdown (the
+/// display model over the SAME bytes the editor holds — headings, lists,
+/// tasks, quotes, fences, tables, links with click targets; unknown Markdown
+/// stays raw). Live/Scratch keep the second-`editor_in` code split: one buffer,
+/// two independent selection/scroll projections.
 priv fn draw_preview(s: AppState, mut v: ui.View<Msg>) {
     let layout = inkfish_core.SessionState.layout(s.session, s.session.mode)
     if !layout.split_preview { return }
+    if s.session.mode is .Notes {
+        draw_markdown_preview(s, mut v)
+        return
+    }
     let doc = active_doc(s)
     let i = if doc != 0u64 { rec_index(s, doc) } else { std.u64.MAX }
     if i == std.u64.MAX || !s.reg.records[i].book.pane_live(s.preview_pane) || s.preview_pane_doc != doc {
@@ -833,6 +1238,54 @@ priv fn draw_preview(s: AppState, mut v: ui.View<Msg>) {
     let t = theme()
     fishkit_ui.section_label(mut v, "preview_head", "Preview — same buffer, own view", t)
     v.editor_in("preview", "Preview", .Fill, .Fill, ui.Font.body(), s.reg.records[i].book, s.preview_pane)
+}
+
+/// Map a segment style onto a palette style (registered per draw).
+priv fn md_seg_style(mut v: ui.View<Msg>, style: inkfish_core.MdSegStyle, theme: ui.tokens.Theme) -> ui.StyleId {
+    let p = fishkit_ui.palette(theme)
+    match style {
+        .Body => v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text) })
+        .Heading { level } => {
+            let pt = if level <= 1u8 { 20.0f32 } else if level == 2u8 { 17.0f32 } else { 14.5f32 }
+            v.style(ui.Style { font: ui.Font.sized(pt, ui.FACE_MEDIUM), color: .Some(p.text) })
+        }
+        .Mono => v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(p.muted) })
+        .Quote => v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+        .Link => v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.accent) })
+        .Muted => v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
+        .Rule => v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.hairline) })
+    }
+}
+
+/// The rendered Markdown preview: one row per display line, each segment with
+/// its mapped style; a line whose first link target is set opens it on click.
+/// The rows are a projection of `s.active_text` — the editor's own committed
+/// bytes, refreshed every tick — so preview and source always show one
+/// revision.
+priv fn draw_markdown_preview(s: AppState, mut v: ui.View<Msg>) {
+    let t = theme()
+    v.col("preview", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        fishkit_ui.section_label(mut v, "preview_head", "Preview — rendered from the same buffer", t)
+        v.scroll("preview_body", ui.Box.fill()) { mut v =>
+            let lines = inkfish_core.md_render(s.active_text)
+            let n = lines.len()
+            for i in 0..n {
+                let line = lines[i]
+                let target = line.click_target
+                v.row("pl_${i}", ui.Box.row(0.0)) { mut v =>
+                    if target.len() > 0u64 {
+                        v.on_click(.OpenLink { target: target.clone() })
+                    }
+                    let m = line.segs.len()
+                    for j in 0..m {
+                        let seg = line.segs[j]
+                        let st = md_seg_style(mut v, seg.style, t)
+                        v.text("ps_${i}_${j}", seg.text, st)
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn draw_status(s: AppState, mut v: ui.View<Msg>) {
@@ -890,6 +1343,17 @@ pub fn main() -> u8 fails { std.NotFound } {
         let _ = sh.set_min_size(860.0, 540.0)
         let host = sh.host_handle()
         let s = AppState.new(host)
+        // Oracle parity (src/main/vault/paths.ts): INKFISH_VAULT overrides the
+        // vault root; otherwise the workbench starts vault-less and ⌘⇧O picks.
+        let env_vault = std.sys.Env.var("INKFISH_VAULT")
+        if env_vault is .Some(v) {
+            if !v.is_empty() {
+                s.vault_root = v.clone()
+                s.session.vault_roots.push(v.clone())
+                s.session.trust(v)
+            }
+        }
+        vault_refresh(mut s)
         ensure_active_pane(mut s)
         let scene = ui.Scene.open_in<Msg>(WIN, CAP, vw, vh)
 
@@ -909,10 +1373,16 @@ pub fn main() -> u8 fails { std.NotFound } {
             }
             if !alive { break }
             drain_route_msgs(mut s, mut scene)
+            // L2 background tick: refresh the active text, run the autosave
+            // debounce, check external edits. A changed state owes a redraw.
+            if tick_l2(mut s, mut scene) { scene.invalidate() }
             let kind = scene.step_host_with(s, mut sh, workbench_draw)
             let active = scene.wants_frame()
             let _ = sh.present(mut scene, kind, active)
         }
+        // Flush-on-quit: the pending autosave text lands before the window
+        // closes (the oracle's "no unsaved state at quit").
+        flush_autosave_quit(mut s)
         sh.close()
         return 0u8
     }

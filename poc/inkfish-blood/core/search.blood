@@ -1,0 +1,72 @@
+/// Vault search — design §2 "Vault service: … · FTS" and §5 L2 ("search").
+/// L2 ships a synchronous substring scan over the corpus (the app supplies
+/// `(rel, text)` docs read from the vault); an index arrives with sync (L4).
+/// Case-insensitive, first-hit-per-line, capped results — pure, cancellable by
+/// `limit` (the app runs it between frames, never blocking input).
+namespace inkfish_core
+
+pub struct SearchHit {
+    pub rel: str
+    /// 0-based line index within the document.
+    pub line: u64
+    /// Byte column of the match within the line.
+    pub col: u64
+    /// The line, trimmed and clipped (display snippet).
+    pub snippet: str
+}
+
+/// Clip a display snippet to `max` bytes on a char boundary (lossy-safe: we
+/// only cut at ASCII spaces when possible, else mid-byte is fine for display
+/// because the app renders via the scene's UTF-8 pipeline).
+priv fn clip_snippet(line: str, max: u64) -> str {
+    let t = std.text.trim(line)
+    if t.len() <= max { return t }
+    let cut = max
+    // Back off to the last space so words are not sliced mid-grapheme.
+    while cut > 0u64 && std.text.byte(t, cut) != 0x20u8 { cut -= 1u64 }
+    if cut == 0u64 { cut = max }
+    return std.text.concat(t[0..cut], "…")
+}
+
+/// Search the corpus: every line containing `query` (case-insensitive) is one
+/// hit, at most `limit` hits, in corpus order. An empty query hits nothing.
+pub fn search_docs(docs: Vec<(str, str)>, query: str, limit: u64) -> Vec<SearchHit> {
+    let out = Vec.new<SearchHit>()
+    if query.len() == 0u64 || limit == 0u64 { return out }
+    let lower_query = text_lower_ascii(query)
+    for (rel, text) in docs {
+        let lower_text = text_lower_ascii(text)
+        let lines = md_lines(text)
+        for li in 0..lines.len() {
+            if out.len() >= limit { return out }
+            let line = md_line_text(text, lines[li])
+            let lower_line = text_lower_ascii(line)
+            let at = std.text.find_from(lower_line, lower_query, 0u64) catch { std.NotFound => std.u64.MAX }
+            if at == std.u64.MAX { continue }
+            out.push(SearchHit {
+                rel: rel.clone()
+                line: li
+                col: at
+                snippet: clip_snippet(line, 160u64)
+            })
+        }
+    }
+    return out
+}
+
+/// Read the vault's Markdown corpus as `(rel, text)` docs (search/tags/links
+/// input). Unreadable files contribute "" (they still appear for rename).
+pub fn vault_corpus(root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let nodes = vault_scan(root)
+    let out = Vec.with_capacity<(str, str)>(nodes.len())
+    for node in nodes {
+        if node.is_dir { continue }
+        let abs = std.path.join(root, node.rel)
+        let text = std.sys.Fs.read_text(abs) catch {
+            std.sys.IoError => ""
+            std.Malformed => ""
+        }
+        out.push((node.rel.clone(), text))
+    }
+    return out
+}

@@ -1,0 +1,777 @@
+/// Markdown block parser, inline spans, frontmatter and the preview render
+/// model — design §5 L2 ("Folio-derived raw/preview then live inline Markdown")
+/// and the acceptance matrix's Markdown row: "table/list/link/code fence/
+/// Obsidian images, relative URLs and wikilinks. No unknown Markdown stripped;
+/// no automatic remote requests."
+///
+/// Pure: no UI, no filesystem. `md_blocks`/`md_spans` keep SOURCE SPANS so the
+/// editor stays the writer and the preview is a projection of the same bytes;
+/// `md_render` is the display model the app maps onto `ui.Style`. Unrecognised
+/// lines fall through to `Paragraph` and render raw — nothing is stripped.
+namespace inkfish_core
+
+// ---------------------------------------------------------------------------
+// Text utilities (shared by the L2 modules)
+// ---------------------------------------------------------------------------
+
+/// ASCII-lowercase a string (bytes >= 0x80 pass through). Enough for vault
+/// case-insensitive matching on POSIX filenames.
+pub fn text_lower_ascii(s: str) -> str {
+    let n = s.len()
+    let out = std.text.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        std.text.push(mut out, std.text.from_scalar(std.text.ascii_lower(std.text.byte(s, i)).to_u32()))
+        i += 1u64
+    }
+    return out
+}
+
+/// `std.text.find_from` wrapped as an Option (`.None` when absent).
+pub fn text_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    let r = std.text.find_from(s, needle, from) catch { std.NotFound => std.u64.MAX }
+    if r == std.u64.MAX { return .None }
+    return .Some(r)
+}
+
+priv fn is_space_b(b: u8) -> bool {
+    return b == 0x20u8 || b == 0x09u8 || b == 0x0au8 || b == 0x0du8
+}
+
+priv fn is_digit_b(b: u8) -> bool {
+    return b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn is_alpha_b(b: u8) -> bool {
+    return (b >= 0x61u8 && b <= 0x7au8) || (b >= 0x41u8 && b <= 0x5au8) || b >= 0x80u8
+}
+
+priv fn is_tag_char_b(b: u8) -> bool {
+    return is_alpha_b(b) || is_digit_b(b) || b == 0x2fu8 || b == 0x5fu8 || b == 0x2du8
+}
+
+// ---------------------------------------------------------------------------
+// Blocks
+// ---------------------------------------------------------------------------
+
+pub enum MdBlockKind {
+    /// `---` frontmatter at the very top of the document.
+    Frontmatter
+    Heading { level: u8 }
+    Hr
+    Quote
+    /// Fenced code block; `lang` is the fence's info string ("" when bare).
+    CodeFence { lang: str }
+    /// `-`/`*`/`+` or `1.` list item — one block per item line.
+    List { ordered: bool }
+    /// `- [ ]` / `- [x]` task item.
+    Task { done: bool }
+    /// A run of `| … |` table rows.
+    Table
+    /// Prose — or any line the parser does not recognise (kept raw).
+    Paragraph
+}
+
+pub struct MdBlock {
+    pub kind: MdBlockKind
+    /// Byte offset of the block's first line.
+    pub start: u64
+    /// Byte offset one past the block's last line (includes its newline).
+    pub end: u64
+}
+
+/// One source line with its byte span.
+pub struct MdLine {
+    pub start: u64
+    pub end: u64
+}
+
+/// Split `text` into lines (no trailing empty line for a final "\n").
+pub fn md_lines(text: str) -> Vec<MdLine> {
+    let n = text.len()
+    let out = Vec.with_capacity<MdLine>(64)
+    if n == 0u64 { return out }
+    let at = 0u64
+    loop {
+        let nl = std.text.find_from(text, "\n", at) catch { std.NotFound => n }
+        let end = if nl >= n { n } else { nl }
+        if at < n { out.push(MdLine { start: at, end }) }
+        if nl >= n { break }
+        at = nl + 1u64
+    }
+    return out
+}
+
+/// The line's text (a trailing \r excluded — CRLF fidelity is the buffer's job).
+pub fn md_line_text(text: str, l: view MdLine) -> str {
+    let end = l.end
+    if end > l.start && std.text.byte(text, end - 1u64) == 0x0du8 { end -= 1u64 }
+    return text[l.start..end].clone()
+}
+
+/// Trim space from a byte range; returns the trimmed `(from, to)`.
+priv fn trim_b_range(s: str, from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    let b = to
+    while a < b && is_space_b(std.text.byte(s, a)) { a += 1u64 }
+    while b > a && is_space_b(std.text.byte(s, b - 1u64)) { b -= 1u64 }
+    return (a, b)
+}
+
+/// Count the fence marker run at the start of `line` (3+ backticks or tildes
+/// after up to 3 spaces). Returns `(marker_char, count, content_start)`;
+/// `(0, 0, 0)` when the line is not a fence.
+priv fn fence_at(text: str, line: view MdLine) -> (u8, u64, u64) {
+    let t = md_line_text(text, line)
+    let n = t.len()
+    let i = 0u64
+    while i < n && i < 3u64 && std.text.byte(t, i) == 0x20u8 { i += 1u64 }
+    if i >= n { return (0u8, 0u64, 0u64) }
+    let c = std.text.byte(t, i)
+    if c != 0x60u8 && c != 0x7eu8 { return (0u8, 0u64, 0u64) }
+    let count = 0u64
+    while i + count < n && std.text.byte(t, i + count) == c { count += 1u64 }
+    if count < 3u64 { return (0u8, 0u64, 0u64) }
+    return (c, count, i + count)
+}
+
+priv fn is_hr_trim(t: str) -> bool {
+    let n = t.len()
+    if n < 3u64 { return false }
+    let c = std.text.byte(t, 0u64)
+    if c != 0x2du8 && c != 0x2au8 && c != 0x5fu8 { return false }
+    let i = 1u64
+    while i < n {
+        let b = std.text.byte(t, i)
+        if b != c && !is_space_b(b) { return false }
+        i += 1u64
+    }
+    return true
+}
+
+/// A leading list marker: `(-|*|+) ` or `(digits.|)) `. Returns
+/// `(marker_end, ordered, content_start)` or `.None`.
+priv fn list_marker_at(t: str) -> Option<(u64, bool, u64)> {
+    let n = t.len()
+    let i = 0u64
+    while i < n && i < 3u64 && std.text.byte(t, i) == 0x20u8 { i += 1u64 }
+    if i >= n { return .None }
+    let b = std.text.byte(t, i)
+    if b == 0x2du8 || b == 0x2au8 || b == 0x2bu8 {
+        if i + 1u64 >= n || !is_space_b(std.text.byte(t, i + 1u64)) { return .None }
+        return .Some((i + 1u64, false, i + 2u64))
+    }
+    if !is_digit_b(b) { return .None }
+    let d = i
+    while d < n && is_digit_b(std.text.byte(t, d)) { d += 1u64 }
+    if d >= n { return .None }
+    let sep = std.text.byte(t, d)
+    if sep != 0x2eu8 && sep != 0x29u8 { return .None }
+    if d + 1u64 >= n || !is_space_b(std.text.byte(t, d + 1u64)) { return .None }
+    return .Some((d + 1u64, true, d + 2u64))
+}
+
+/// `[ ]` / `[x]` / `[X]` right after a list marker (plus optional space).
+priv fn task_marker_at(t: str, from: u64) -> Option<bool> {
+    let n = t.len()
+    let i = from
+    while i < n && is_space_b(std.text.byte(t, i)) { i += 1u64 }
+    if i + 2u64 > n { return .None }
+    if std.text.byte(t, i) != 0x5bu8 { return .None }
+    let m = std.text.byte(t, i + 1u64)
+    if m == 0x20u8 { return .Some(false) }
+    if m == 0x78u8 || m == 0x58u8 { return .Some(true) }
+    return .None
+}
+
+/// Scan `text` into blocks. Line-oriented and forgiving: a line that matches
+/// nothing becomes part of a Paragraph run, so unknown Markdown survives.
+pub fn md_blocks(text: str) -> Vec<MdBlock> {
+    let lines = md_lines(text)
+    let out = Vec.with_capacity<MdBlock>(lines.len())
+    let n = lines.len()
+    let i = 0u64
+    while i < n {
+        let l = lines[i]
+        let t = md_line_text(text, l)
+        let (ta, tb) = trim_b_range(t, 0u64, t.len())
+        let tt = t[ta..tb]
+        // Frontmatter only at the very top.
+        if i == 0u64 && tt == "---" {
+            let j = 1u64
+            let closed = false
+            while j < n {
+                let lt = md_line_text(text, lines[j])
+                let (la, lb) = trim_b_range(lt, 0u64, lt.len())
+                if lt[la..lb] == "---" {
+                    closed = true
+                    break
+                }
+                j += 1u64
+            }
+            if closed {
+                out.push(MdBlock { kind: .Frontmatter, start: l.start, end: lines[j].end })
+                i = j + 1u64
+            } else {
+                // Unterminated: keep everything so nothing is lost.
+                out.push(MdBlock { kind: .Paragraph, start: l.start, end: lines[n - 1u64].end })
+                i = n
+            }
+            continue
+        }
+        // Fenced code.
+        let (fc, fcount, fstart) = fence_at(text, l)
+        if fc != 0u8 {
+            let info = std.text.trim(t[fstart..])
+            let j = i + 1u64
+            let closed = false
+            while j < n {
+                let (c2, count2, _) = fence_at(text, lines[j])
+                if c2 == fc && count2 >= fcount { closed = true; break }
+                j += 1u64
+            }
+            let end = if closed { lines[j].end } else { lines[n - 1u64].end }
+            out.push(MdBlock { kind: .CodeFence { lang: info }, start: l.start, end })
+            i = if closed { j + 1u64 } else { n }
+            continue
+        }
+        if tt.len() == 0u64 { i += 1u64; continue }
+        // Headings.
+        if std.text.byte(tt, 0u64) == 0x23u8 {
+            let level = 0u64
+            while level < 6u64 && level < tt.len() && std.text.byte(tt, level) == 0x23u8 { level += 1u64 }
+            if level < tt.len() && std.text.byte(tt, level) == 0x20u8 {
+                out.push(MdBlock { kind: .Heading { level: level.to_u8() }, start: l.start, end: l.end })
+                i += 1u64
+                continue
+            }
+        }
+        if is_hr_trim(tt) {
+            out.push(MdBlock { kind: .Hr, start: l.start, end: l.end })
+            i += 1u64
+            continue
+        }
+        // Quotes: a run of `>` lines (blank lines end the run).
+        if std.text.byte(tt, 0u64) == 0x3eu8 {
+            let j = i
+            while j < n {
+                let lt = md_line_text(text, lines[j])
+                let (la, lb) = trim_b_range(lt, 0u64, lt.len())
+                if lb - la == 0u64 { break }
+                if std.text.byte(lt, la) != 0x3eu8 { break }
+                j += 1u64
+            }
+            out.push(MdBlock { kind: .Quote, start: l.start, end: lines[j - 1u64].end })
+            i = j
+            continue
+        }
+        // Lists / tasks (one block per item line).
+        if list_marker_at(t) is .Some(mk) {
+            let (mend, ordered, cstart) = mk
+            let _ = mend
+            let task = task_marker_at(t, cstart)
+            let kind = if task is .Some(done) {
+                MdBlockKind.Task { done }
+            } else {
+                MdBlockKind.List { ordered }
+            }
+            out.push(MdBlock { kind, start: l.start, end: l.end })
+            i += 1u64
+            continue
+        }
+        // Table rows: trimmed line starts AND ends with '|'.
+        if tt.len() >= 2u64 && std.text.byte(tt, 0u64) == 0x7cu8 && std.text.byte(tt, tt.len() - 1u64) == 0x7cu8 {
+            let j = i
+            while j < n {
+                let lt = md_line_text(text, lines[j])
+                let (la, lb) = trim_b_range(lt, 0u64, lt.len())
+                if lb - la < 2u64 { break }
+                if std.text.byte(lt, la) != 0x7cu8 || std.text.byte(lt, lb - 1u64) != 0x7cu8 { break }
+                j += 1u64
+            }
+            out.push(MdBlock { kind: .Table, start: l.start, end: lines[j - 1u64].end })
+            i = j
+            continue
+        }
+        // Paragraph run: consecutive non-blank, non-special lines.
+        let j = i
+        while j < n {
+            let lt = md_line_text(text, lines[j])
+            let (la, lb) = trim_b_range(lt, 0u64, lt.len())
+            if lb - la == 0u64 { break }
+            let ltt = lt[la..lb]
+            let (fc2, _, _) = fence_at(text, lines[j])
+            if fc2 != 0u8 { break }
+            if std.text.byte(ltt, 0u64) == 0x23u8 && ltt.len() > 1u64 && std.text.byte(ltt, 1u64) == 0x20u8 { break }
+            if is_hr_trim(ltt) { break }
+            if std.text.byte(ltt, 0u64) == 0x3eu8 { break }
+            if list_marker_at(lt) is .Some(_) { break }
+            if ltt.len() >= 2u64 && std.text.byte(ltt, 0u64) == 0x7cu8 && std.text.byte(ltt, ltt.len() - 1u64) == 0x7cu8 { break }
+            j += 1u64
+        }
+        out.push(MdBlock { kind: .Paragraph, start: l.start, end: lines[j - 1u64].end })
+        i = j
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Inline spans
+// ---------------------------------------------------------------------------
+
+pub enum MdSpanKind {
+    Code
+    Bold
+    Italic
+    Strike
+    /// `[label](target)`; `target` may be relative or remote.
+    Link { label: str, target: str }
+    /// `[[target]]` / `[[target|alias]]`.
+    WikiLink { target: str, alias: str }
+    /// `![alt](src)` / `![[src]]` — Obsidian images and markdown images.
+    Image { alt: str, src: str }
+    Tag { name: str }
+}
+
+pub struct MdSpan {
+    pub kind: MdSpanKind
+    /// Byte span of the WHOLE match including markers (source is kept).
+    pub start: u64
+    pub end: u64
+}
+
+/// Inline spans inside `text[from..to]`. Patterns are tried in precedence
+/// order at each position; a match consumes its range (no overlaps).
+pub fn md_spans(text: str, from: u64, to: u64) -> Vec<MdSpan> {
+    let out = Vec.new<MdSpan>()
+    let i = from
+    while i < to {
+        let b = std.text.byte(text, i)
+        // `code`
+        if b == 0x60u8 {
+            let j = std.text.find_from(text, "`", i + 1u64) catch { std.NotFound => to }
+            if j != std.u64.MAX && j < to {
+                out.push(MdSpan { kind: .Code, start: i, end: j + 1u64 })
+                i = j + 1u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        // Images: ![[src]] and ![alt](src) — before the bare-link '[' case.
+        if b == 0x21u8 && i + 2u64 < to && std.text.byte(text, i + 1u64) == 0x5bu8 && std.text.byte(text, i + 2u64) == 0x5bu8 {
+            let close = std.text.find_from(text, "]]", i + 3u64) catch { std.NotFound => to }
+            if close != std.u64.MAX && close < to {
+                let inner = text[i + 3u64..close]
+                out.push(MdSpan { kind: .Image { alt: "", src: inner.clone() }, start: i, end: close + 2u64 })
+                i = close + 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if b == 0x21u8 && i + 1u64 < to && std.text.byte(text, i + 1u64) == 0x5bu8 {
+            let label_close = std.text.find_from(text, "](", i + 2u64) catch { std.NotFound => to }
+            if label_close != std.u64.MAX && label_close < to {
+                let paren = std.text.find_from(text, ")", label_close + 2u64) catch { std.NotFound => to }
+                if paren != std.u64.MAX && paren < to {
+                    let alt = text[i + 2u64..label_close]
+                    let src = text[label_close + 2u64..paren]
+                    out.push(MdSpan { kind: .Image { alt: alt.clone(), src: src.clone() }, start: i, end: paren + 1u64 })
+                    i = paren + 1u64
+                    continue
+                }
+            }
+            i += 1u64
+            continue
+        }
+        // Wikilinks and links.
+        if b == 0x5bu8 {
+            if i + 1u64 < to && std.text.byte(text, i + 1u64) == 0x5bu8 {
+                let close = std.text.find_from(text, "]]", i + 2u64) catch { std.NotFound => to }
+                if close != std.u64.MAX && close < to {
+                    let inner = text[i + 2u64..close]
+                    let pipe = std.text.find_from(inner, "|", 0u64) catch { std.NotFound => std.u64.MAX }
+                    if pipe != std.u64.MAX {
+                        let target = inner[0..pipe]
+                        let alias = inner[pipe + 1u64..]
+                        out.push(MdSpan { kind: .WikiLink { target: target.clone(), alias: alias.clone() }, start: i, end: close + 2u64 })
+                    } else {
+                        out.push(MdSpan { kind: .WikiLink { target: inner.clone(), alias: "" }, start: i, end: close + 2u64 })
+                    }
+                    i = close + 2u64
+                    continue
+                }
+                i += 1u64
+                continue
+            }
+            let label_close = std.text.find_from(text, "](", i + 1u64) catch { std.NotFound => to }
+            if label_close != std.u64.MAX && label_close < to {
+                let paren = std.text.find_from(text, ")", label_close + 2u64) catch { std.NotFound => to }
+                if paren != std.u64.MAX && paren < to {
+                    let label = text[i + 1u64..label_close]
+                    let target = text[label_close + 2u64..paren]
+                    out.push(MdSpan { kind: .Link { label: label.clone(), target: target.clone() }, start: i, end: paren + 1u64 })
+                    i = paren + 1u64
+                    continue
+                }
+            }
+            i += 1u64
+            continue
+        }
+        // **bold**
+        if b == 0x2au8 && i + 1u64 < to && std.text.byte(text, i + 1u64) == 0x2au8 {
+            let close = std.text.find_from(text, "**", i + 2u64) catch { std.NotFound => to }
+            if close != std.u64.MAX && close < to {
+                out.push(MdSpan { kind: .Bold, start: i, end: close + 2u64 })
+                i = close + 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        // *italic* / _italic_ (the underscore form needs a word boundary before
+        // it, so `walk_over` stays raw — the TS oracle's rule).
+        if b == 0x2au8 || b == 0x5fu8 {
+            let prev_ok = b == 0x2au8 || i == 0u64 || !is_alpha_b(std.text.byte(text, i - 1u64))
+            if prev_ok {
+                let close = std.text.find_from(text, std.text.from_scalar(b.to_u32()), i + 1u64) catch { std.NotFound => to }
+                if close != std.u64.MAX && close < to && close > i + 1u64 {
+                    out.push(MdSpan { kind: .Italic, start: i, end: close + 1u64 })
+                    i = close + 1u64
+                    continue
+                }
+            }
+            i += 1u64
+            continue
+        }
+        // ~~strike~~
+        if b == 0x7eu8 && i + 1u64 < to && std.text.byte(text, i + 1u64) == 0x7eu8 {
+            let close = std.text.find_from(text, "~~", i + 2u64) catch { std.NotFound => to }
+            if close != std.u64.MAX && close < to {
+                out.push(MdSpan { kind: .Strike, start: i, end: close + 2u64 })
+                i = close + 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        // #tag at a word boundary
+        if b == 0x23u8 {
+            let prev_ok = i == 0u64 || is_space_b(std.text.byte(text, i - 1u64))
+            if prev_ok {
+                let j = i + 1u64
+                while j < to && is_tag_char_b(std.text.byte(text, j)) { j += 1u64 }
+                if j > i + 1u64 {
+                    out.push(MdSpan { kind: .Tag { name: text[i + 1u64..j].clone() }, start: i, end: j })
+                    i = j
+                    continue
+                }
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Frontmatter (port of src/main/vault/frontmatter.ts)
+// ---------------------------------------------------------------------------
+
+pub struct FmParse {
+    /// `key: value` pairs in document order; list values keep the raw
+    /// `[a, b]` string (callers split with `fm_list`).
+    pub fields: Vec<(str, str)>
+    /// Byte offset where the body starts (0 when there is no frontmatter).
+    pub body_start: u64
+}
+
+/// Minimal `---\nkey: value\n---\nbody` parser. No frontmatter → empty fields
+/// and `body_start` 0 (the whole text is the body).
+pub fn fm_parse(md: str) -> FmParse {
+    if !md.starts_with("---") { return FmParse { fields: Vec.new<(str, str)>(), body_start: 0u64 } }
+    let end = std.text.find_from(md, "\n---", 3u64) catch { std.NotFound => std.u64.MAX }
+    if end == std.u64.MAX { return FmParse { fields: Vec.new<(str, str)>(), body_start: 0u64 } }
+    let fields = Vec.new<(str, str)>()
+    let block = md[3..end]
+    let lines = md_lines(block)
+    for k in 0..lines.len() {
+        let line = md_line_text(block, lines[k])
+        let colon = std.text.find_from(line, ":", 0u64) catch { std.NotFound => std.u64.MAX }
+        if colon == std.u64.MAX { continue }
+        let key = std.text.trim(line[0..colon])
+        let val = std.text.trim(line[colon + 1u64..])
+        if key.len() == 0u64 { continue }
+        fields.push((key, val))
+    }
+    let body_start = end + 4u64
+    let body_off = if body_start < md.len() && std.text.byte(md, body_start) == 0x0au8 { body_start + 1u64 } else { body_start }
+    return FmParse { fields, body_start: body_off }
+}
+
+/// Split a frontmatter list value (`[a, b]` or a bare `a`) into items.
+pub fn fm_list(value: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let v = std.text.trim(value)
+    if v.len() < 2u64 || !v.starts_with("[") || !v.ends_with("]") {
+        if v.len() > 0u64 { out.push(v) }
+        return out
+    }
+    let inner = v[1..v.len() - 1u64]
+    let at = 0u64
+    let n = inner.len()
+    loop {
+        let comma = std.text.find_from(inner, ",", at) catch { std.NotFound => n }
+        let piece = if comma >= n { std.text.trim(inner[at..]) } else { std.text.trim(inner[at..comma]) }
+        if piece.len() > 0u64 { out.push(piece) }
+        if comma >= n { break }
+        at = comma + 1u64
+    }
+    return out
+}
+
+/// Render frontmatter pairs (`---` block + closing newline), the shape of
+/// `stringifyFrontmatter`.
+pub fn fm_stringify(pairs: Vec<(str, str)>) -> str {
+    let out = std.text.with_capacity(64)
+    std.text.push(mut out, "---\n")
+    for (k, v) in pairs {
+        std.text.push(mut out, k)
+        std.text.push(mut out, ": ")
+        std.text.push(mut out, v)
+        std.text.push(mut out, "\n")
+    }
+    std.text.push(mut out, "---\n")
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The preview render model
+// ---------------------------------------------------------------------------
+
+/// Segment styles the app maps onto `ui.Style` (font size/face + palette color).
+pub enum MdSegStyle {
+    Body
+    Heading { level: u8 }
+    Mono
+    Quote
+    Link
+    Muted
+    Rule
+}
+
+pub struct MdSeg {
+    pub text: str
+    pub style: MdSegStyle
+}
+
+/// One rendered display line: styled segments in order, plus the target the
+/// line opens when clicked (first Link/WikiLink/Image target; "" = none).
+pub struct MdRenderLine {
+    pub segs: Vec<MdSeg>
+    pub click_target: str
+}
+
+priv fn push_seg(mut segs: Vec<MdSeg>, text: view str, move style: MdSegStyle) {
+    if text.len() == 0u64 { return }
+    segs.push(MdSeg { text: text.to_owned(), style })
+}
+
+/// Render inline spans over `text[from..to]` into segments: markers of known
+/// inline syntax are replaced by their display text; everything else raw.
+priv fn render_inline(text: str, from: u64, to: u64, spans: Vec<MdSpan>, mut segs: Vec<MdSeg>) {
+    let cursor = from
+    for sp in spans {
+        if sp.start < from { continue }
+        if sp.end > to { break }
+        if sp.start > cursor { push_seg(mut segs, text[cursor..sp.start], .Body) }
+        match sp.kind {
+            .Code => push_seg(mut segs, text[sp.start..sp.end], .Mono),
+            .Bold => push_seg(mut segs, text[sp.start + 2u64..sp.end - 2u64], .Body),
+            .Italic => push_seg(mut segs, text[sp.start + 1u64..sp.end - 1u64], .Body),
+            .Strike => push_seg(mut segs, text[sp.start + 2u64..sp.end - 2u64], .Body),
+            .Link { label, target } => {
+                let shown = if label.len() > 0u64 { label } else { target }
+                push_seg(mut segs, shown, .Link)
+            }
+            .WikiLink { target, alias } => {
+                let shown = if alias.len() > 0u64 { alias } else { target }
+                push_seg(mut segs, shown, .Link)
+            }
+            .Image { alt, src } => {
+                let shown = if alt.len() > 0u64 { alt } else { src }
+                push_seg(mut segs, std.text.concat("▣ ", shown), .Muted)
+            }
+            .Tag { name } => push_seg(mut segs, std.text.concat("#", name), .Muted)
+        }
+        cursor = sp.end
+    }
+    if cursor < to { push_seg(mut segs, text[cursor..to], .Body) }
+}
+
+/// Exclude a trailing \r from a display slice.
+priv fn strip_cr(text: str, from: u64, to: u64) -> str {
+    let end = to
+    if end > from && std.text.byte(text, end - 1u64) == 0x0du8 { end -= 1u64 }
+    return text[from..end].clone()
+}
+
+/// For a list/task block: the absolute content range after the marker (and
+/// task box), plus the first link target inside it.
+priv fn list_content(text: str, blk: view MdBlock) -> (u64, u64) {
+    let sub = text[blk.start..blk.end]
+    let lines = md_lines(sub)
+    if lines.len() == 0u64 { return (blk.start, blk.end) }
+    let t = md_line_text(sub, lines[0])
+    let n = t.len()
+    let cstart = 0u64
+    if list_marker_at(t) is .Some(mk) {
+        let (_me, _ord, cs) = mk
+        cstart = cs
+    }
+    if task_marker_at(t, cstart) is .Some(td) {
+        let _ = td
+        let i = cstart
+        while i < n && is_space_b(std.text.byte(t, i)) { i += 1u64 }
+        cstart = i + 3u64 // "[x] "
+    }
+    let (a, b) = trim_b_range(t, cstart, n)
+    return (blk.start + a, blk.start + b)
+}
+
+/// The display marker for a list item ("•" or the source's "1." / "2)").
+priv fn list_display_marker(text: str, blk: view MdBlock) -> str {
+    let sub = text[blk.start..blk.end]
+    let lines = md_lines(sub)
+    if lines.len() == 0u64 { return "•" }
+    let lt = md_line_text(sub, lines[0])
+    if list_marker_at(lt) is .None { return "•" }
+    let .Some((mend, ordered, cstart)) = list_marker_at(lt) else { return "•" }
+    let _ = mend
+    if !ordered { return "•" }
+    return std.text.trim(lt[0..cstart])
+}
+
+/// The first Link/WikiLink/Image target inside a byte range ("" = none).
+priv fn first_link_target(text: str, from: u64, to: u64) -> str {
+    let spans = md_spans(text, from, to)
+    for sp in spans {
+        match sp.kind {
+            .Link { target, .. } => return target.clone(),
+            .WikiLink { target, .. } => return target.clone(),
+            .Image { src, .. } => return src.clone(),
+            _ => ()
+        }
+    }
+    return ""
+}
+
+/// The document's display model: one `MdRenderLine` per source line that
+/// survives (frontmatter hides; fences render raw in Mono; headings, lists,
+/// tasks, quotes and tables get their display treatment). The app renders each
+/// segment with the style its `MdSegStyle` maps to and opens `click_target`
+/// on click — the preview is a projection of the same bytes the editor holds.
+pub fn md_render(text: str) -> Vec<MdRenderLine> {
+    let out = Vec.with_capacity<MdRenderLine>(64)
+    let blocks = md_blocks(text)
+    for bi in 0..blocks.len() {
+        let blk = blocks[bi]
+        match blk.kind {
+            .Frontmatter => ()
+            .Heading { level } => {
+                let at = blk.start
+                let n = text.len()
+                while at < n && std.text.byte(text, at) == 0x23u8 { at += 1u64 }
+                while at < n && std.text.byte(text, at) == 0x20u8 { at += 1u64 }
+                let segs = Vec.new<MdSeg>()
+                push_seg(mut segs, strip_cr(text, at, blk.end), .Heading { level })
+                out.push(MdRenderLine { segs, click_target: "" })
+            }
+            .Hr => {
+                let segs = Vec.new<MdSeg>()
+                push_seg(mut segs, "────────────────", .Rule)
+                out.push(MdRenderLine { segs, click_target: "" })
+            }
+            .CodeFence { .. } => {
+                // Raw content lines between the fences, in Mono (fences hide).
+                let sub = text[blk.start..blk.end]
+                let lines = md_lines(sub)
+                let li = 1u64
+                while li < lines.len() {
+                    let (fc, _, _) = fence_at(sub, lines[li])
+                    if fc != 0u8 { break }
+                    let segs = Vec.new<MdSeg>()
+                    push_seg(mut segs, md_line_text(sub, lines[li]), .Mono)
+                    out.push(MdRenderLine { segs, click_target: "" })
+                    li += 1u64
+                }
+            }
+            .Quote => {
+                let sub = text[blk.start..blk.end]
+                let lines = md_lines(sub)
+                for li in 0..lines.len() {
+                    let lt = md_line_text(sub, lines[li])
+                    let (la, lb) = trim_b_range(lt, 0u64, lt.len())
+                    let cstart = la
+                    if lb > la && std.text.byte(lt, la) == 0x3eu8 {
+                        cstart = la + 1u64
+                        let (ca, cb) = trim_b_range(lt, cstart, lb)
+                        cstart = if cb > ca { ca } else { cstart }
+                    }
+                    let segs = Vec.new<MdSeg>()
+                    push_seg(mut segs, "▌ ", .Quote)
+                    let spans = md_spans(text, blk.start + cstart, blk.start + lb)
+                    render_inline(text, blk.start + cstart, blk.start + lb, spans, mut segs)
+                    let target = first_link_target(text, blk.start + cstart, blk.start + lb)
+                    out.push(MdRenderLine { segs, click_target: target })
+                }
+            }
+            .List { .. } => {
+                let (ca, cb) = list_content(text, blk)
+                let segs = Vec.new<MdSeg>()
+                push_seg(mut segs, std.text.concat(list_display_marker(text, blk), " "), .Body)
+                let spans = md_spans(text, ca, cb)
+                render_inline(text, ca, cb, spans, mut segs)
+                let target = first_link_target(text, ca, cb)
+                out.push(MdRenderLine { segs, click_target: target })
+            }
+            .Task { done } => {
+                let (ca, cb) = list_content(text, blk)
+                let segs = Vec.new<MdSeg>()
+                push_seg(mut segs, if done { "☑ " } else { "☐ " }, .Body)
+                let spans = md_spans(text, ca, cb)
+                render_inline(text, ca, cb, spans, mut segs)
+                let target = first_link_target(text, ca, cb)
+                out.push(MdRenderLine { segs, click_target: target })
+            }
+            .Table => {
+                // Raw rows in Mono so pipes stay aligned (shape kept as-is).
+                let sub = text[blk.start..blk.end]
+                let lines = md_lines(sub)
+                for li in 0..lines.len() {
+                    let segs = Vec.new<MdSeg>()
+                    push_seg(mut segs, md_line_text(sub, lines[li]), .Mono)
+                    out.push(MdRenderLine { segs, click_target: "" })
+                }
+            }
+            .Paragraph => {
+                let sub = text[blk.start..blk.end]
+                let lines = md_lines(sub)
+                for li in 0..lines.len() {
+                    let lt = md_line_text(sub, lines[li])
+                    let (la, lb) = trim_b_range(lt, 0u64, lt.len())
+                    let abs_a = blk.start + lines[li].start + la
+                    let abs_b = blk.start + lines[li].start + lb
+                    let segs = Vec.new<MdSeg>()
+                    let spans = md_spans(text, abs_a, abs_b)
+                    render_inline(text, abs_a, abs_b, spans, mut segs)
+                    let target = first_link_target(text, abs_a, abs_b)
+                    out.push(MdRenderLine { segs, click_target: target })
+                }
+            }
+        }
+    }
+    return out
+}

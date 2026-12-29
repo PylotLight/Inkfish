@@ -1,0 +1,239 @@
+/// L2 Markdown tests: the block parser, inline spans, the preview render model
+/// and frontmatter — the acceptance matrix's Markdown row ("table/list/link/
+/// code fence/Obsidian images, relative URLs and wikilinks. No unknown
+/// Markdown stripped"). Pure: no services.
+namespace inkfish_core
+
+test "md_lines splits lines and keeps byte spans" {
+    let lines = md_lines("ab\ncd\nef")
+    assert lines.len() == 3u64
+    assert md_line_text("ab\ncd\nef", lines[0]) == "ab"
+    assert md_line_text("ab\ncd\nef", lines[1]) == "cd"
+    assert md_line_text("ab\ncd\nef", lines[2]) == "ef"
+    // A trailing newline adds no empty line.
+    assert md_lines("ab\n").len() == 1u64
+    // CRLF: the \r is excluded from the line text.
+    let crlf = md_lines("ab\r\ncd")
+    assert md_line_text("ab\r\ncd", crlf[0]) == "ab"
+}
+
+test "md_blocks classifies headings, hr, quotes, fences, lists, tasks, tables" {
+    let doc = "---\ntitle: T\n---\n# Head\n\n***\n\n> quote\n> more\n\n```rust\nlet x = 1;\n```\n\n- one\n- [x] two\n1. three\n\n| a | b |\n| - | - |\n\nplain prose\nstill prose\n"
+    let blocks = md_blocks(doc)
+    // Frontmatter first.
+    assert blocks[0].kind is .Frontmatter
+    // Heading level 1.
+    assert blocks[1].kind is .Heading { level: 1u8 }
+    // Horizontal rule.
+    let saw_hr = false
+    let saw_quote = false
+    let saw_fence = false
+    let saw_list = false
+    let saw_task = false
+    let saw_ordered = false
+    let saw_table = false
+    let saw_para = false
+    for b in blocks {
+        match b.kind {
+            .Hr => saw_hr = true,
+            .Quote => saw_quote = true,
+            .CodeFence { lang } => { saw_fence = true; assert lang == "rust" }
+            .List { ordered } => {
+                if ordered { saw_ordered = true } else { saw_list = true }
+            }
+            .Task { done } => { saw_task = true; assert done }
+            .Table => saw_table = true,
+            .Paragraph => saw_para = true,
+            _ => ()
+        }
+    }
+    assert saw_hr && saw_quote && saw_fence && saw_list && saw_task && saw_table && saw_para && saw_ordered
+}
+
+test "unknown Markdown is never stripped — it parses as Paragraph and renders raw" {
+    let doc = "== custom markup ==\n%% comment %%\n"
+    let blocks = md_blocks(doc)
+    assert blocks.len() > 0u64
+    let all_para = true
+    for b in blocks {
+        match b.kind {
+            .Paragraph => ()
+            _ => all_para = false
+        }
+    }
+    assert all_para
+    let rendered = md_render(doc)
+    let joined = std.text.with_capacity(64)
+    for line in rendered {
+        for seg in line.segs { std.text.push(mut joined, seg.text) }
+    }
+    assert joined.contains("== custom markup ==")
+    assert joined.contains("%% comment %%")
+}
+
+test "md_spans finds code, emphasis, links, wikilinks, images and tags" {
+    let doc = "see `code`, **bold**, *it*, ~~gone~~, [label](notes/x.md), [[wiki]], [[wiki|alias]], ![alt](img/a.png), ![[img/b.png]] and #tag/sub here"
+    let spans = md_spans(doc, 0u64, doc.len())
+    let saw_code = false
+    let saw_bold = false
+    let saw_italic = false
+    let saw_strike = false
+    let saw_link = false
+    let saw_wiki = false
+    let saw_wiki_alias = false
+    let saw_img_md = false
+    let saw_img_obs = false
+    let saw_tag = false
+    for sp in spans {
+        match sp.kind {
+            .Code => saw_code = true,
+            .Bold => saw_bold = true,
+            .Italic => saw_italic = true,
+            .Strike => saw_strike = true,
+            .Link { label, target } => { saw_link = true; assert label == "label"; assert target == "notes/x.md" }
+            .WikiLink { target, alias } => {
+                if alias.len() == 0u64 {
+                    saw_wiki = true
+                    assert target == "wiki"
+                } else {
+                    saw_wiki_alias = true
+                    assert target == "wiki" && alias == "alias"
+                }
+            }
+            .Image { alt, src } => {
+                if alt.len() == 0u64 { saw_img_obs = true; assert src == "img/b.png" } else { saw_img_md = true; assert alt == "alt" && src == "img/a.png" }
+            }
+            .Tag { name } => { saw_tag = true; assert name == "tag/sub" }
+        }
+    }
+    assert saw_code && saw_bold && saw_italic && saw_strike && saw_link && saw_wiki && saw_wiki_alias && saw_img_md && saw_img_obs && saw_tag
+}
+
+test "md_render: headings lose their #, code stays Mono, lists get bullets, links carry click targets" {
+    let doc = "# Title\n\n- item [[note]]\n\n```txt\nraw line\n```\n\n> quoted [x](y.md)\n\n| a | b |\n"
+    let rendered = md_render(doc)
+    let saw_heading = false
+    let saw_bullet = false
+    let saw_mono_raw = false
+    let saw_quote = false
+    let saw_link_target = false
+    for line in rendered {
+        for seg in line.segs {
+            match seg.style {
+                .Heading { level } => { saw_heading = true; assert level == 1u8; assert seg.text == "Title" }
+                .Mono => { if seg.text == "raw line" { saw_mono_raw = true } }
+                _ => ()
+            }
+        }
+        let plain = std.text.with_capacity(64)
+        for seg in line.segs { std.text.push(mut plain, seg.text) }
+        if plain.starts_with("• ") { saw_bullet = true }
+        if plain.starts_with("▌ ") { saw_quote = true }
+        if line.click_target.len() > 0u64 { saw_link_target = true }
+    }
+    assert saw_heading && saw_bullet && saw_mono_raw && saw_quote && saw_link_target
+}
+
+test "md_render hides frontmatter and renders tasks with boxes" {
+    let doc = "---\ntitle: hidden\n---\n- [ ] open\n- [x] done\n"
+    let rendered = md_render(doc)
+    let joined = std.text.with_capacity(64)
+    for line in rendered {
+        for seg in line.segs { std.text.push(mut joined, seg.text) }
+    }
+    assert !joined.contains("hidden")
+    assert joined.contains("☐ open")
+    assert joined.contains("☑ done")
+}
+
+test "frontmatter parse/stringify/list round-trips" {
+    let md = "---\ntitle: My Note\ntags: [alpha, beta]\nkind: daily\n---\nbody text\n"
+    let fm = fm_parse(md)
+    assert fm.fields.len() == 3u64
+    assert fm.fields[0].0 == "title" && fm.fields[0].1 == "My Note"
+    assert fm.fields[1].0 == "tags" && fm.fields[1].1 == "[alpha, beta]"
+    let items = fm_list(fm.fields[1].1)
+    assert items.len() == 2u64 && items[0] == "alpha" && items[1] == "beta"
+    assert fm_list("solo")[0] == "solo"
+    // The body starts after the closing fence.
+    let body = md[fm.body_start..]
+    assert body == "body text\n"
+    // Stringify round-trips the pairs.
+    let out = fm_stringify(fm.fields)
+    let fm2 = fm_parse(out)
+    assert fm2.fields.len() == 3u64
+    assert fm2.fields[1].1 == "[alpha, beta]"
+    // No frontmatter → empty fields, body_start 0.
+    let plain = fm_parse("# just text\n")
+    assert plain.fields.len() == 0u64 && plain.body_start == 0u64
+}
+
+test "text_lower_ascii lowercases ASCII and passes the rest through" {
+    assert text_lower_ascii("Hello WORLD") == "hello world"
+    assert text_lower_ascii("MiXeD-123") == "mixed-123"
+    assert text_lower_ascii("") == ""
+}
+
+/// L2 measurement (the ledger's "actual measurements, not donor benchmarks"):
+/// the preview is a pure projection rebuilt per frame, so the parser/renderer
+/// must stay cheap on a realistic note. A ~48 KB synthetic document (900 lines
+/// of headings, lists, tasks, quotes, fences, tables and links) is rendered
+/// end-to-end; the budget is deliberately loose (CI-less local machine) but
+/// three orders above the per-frame cost a 2 KB note actually costs.
+test "md_render throughput on a 48 KB synthetic note (measured)" {
+    provide { std.sys.Clock.Live } {
+    let doc = std.text.with_capacity(64 * 1024)
+    let n = 0u64
+    while n < 1600u64 {
+        let k = n % 9u64
+        if k == 0u64 {
+            std.text.push(mut doc, "## Heading ${n}\n\n")
+        } else if k == 1u64 {
+            std.text.push(mut doc, "- list item ${n} with [[note-${n}]] and #tag${n}\n")
+        } else if k == 2u64 {
+            std.text.push(mut doc, "- [x] task ${n}\n")
+        } else if k == 3u64 {
+            std.text.push(mut doc, "> quoted **bold** and `code` ${n}\n\n")
+        } else if k == 4u64 {
+            std.text.push(mut doc, "```rust\nlet x = ${n};\n```\n\n")
+        } else if k == 5u64 {
+            std.text.push(mut doc, "| a | b |\n| - | - |\n| ${n} | x |\n\n")
+        } else if k == 6u64 {
+            std.text.push(mut doc, "prose with [label](notes/x.md), *it*, ~~gone~~ and ![alt](img/a.png) ${n}\n\n")
+        } else if k == 7u64 {
+            std.text.push(mut doc, "---\n\n")
+        } else {
+            std.text.push(mut doc, "plain line ${n}\n")
+        }
+        n += 1u64
+    }
+    let timer = std.time.Timer.start()
+    let lines = md_render(doc)
+    let elapsed_ms = std.time.Timer.elapsed_ms(timer)
+    let _ = dbg("md_render: ${doc.len()} bytes -> ${lines.len()} lines in ${elapsed_ms} ms")
+    assert doc.len() > 40_000u64
+    assert lines.len() > 1600u64
+    // Loose budget: the whole 48 KB projection inside 250 ms on this machine.
+    assert elapsed_ms < 250u64
+    }
+}
+
+test "search_docs throughput on a 100-file synthetic vault (measured)" {
+    provide { std.sys.Clock.Live } {
+    let docs = Vec.with_capacity<(str, str)>(100)
+    let n = 0u64
+    while n < 100u64 {
+        let text = std.text.with_capacity(64)
+        std.text.push(mut text, "# Note ${n}\n\nfindme-${n} body text\n")
+        let rel = "notes/note-${n}.md"
+        docs.push((rel, text))
+        n += 1u64
+    }
+    let timer = std.time.Timer.start()
+    let hits = search_docs(docs, "findme-42", 50u64)
+    let elapsed_ms = std.time.Timer.elapsed_ms(timer)
+    let _ = dbg("search_docs: 100 docs in ${elapsed_ms} ms, hits = ${hits.len()}")
+    assert hits.len() == 1u64
+    assert elapsed_ms < 250u64
+    }
+}

@@ -1,0 +1,262 @@
+/// Links, backlinks and tags — design §5 L2 ("vault tree, links, tags") and
+/// the acceptance matrix's Markdown row ("relative URLs and wikilinks"). The
+/// rename/link gate lives here too: `links_rewrite` rewrites every reference
+/// to a renamed note, `links_rewrite_vault` applies it across the vault.
+///
+/// Pure over text: the caller supplies the corpus (docs as `(rel, text)`);
+/// resolution is exact-match first, then case-insensitive, then basename — the
+/// Obsidian order. No automatic remote requests: `remote` links are recorded,
+/// never fetched.
+namespace inkfish_core
+
+pub struct LinkRef {
+    /// Byte span of the whole reference in its document.
+    pub start: u64
+    pub end: u64
+    /// The referenced path/name (wikilink target or markdown-link URL).
+    pub target: str
+    /// Display alias ("" when absent).
+    pub alias: str
+    /// True for `http://`, `https://`, `mailto:` targets (never fetched).
+    pub remote: bool
+}
+
+pub fn link_is_remote(target: str) -> bool {
+    return target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:")
+}
+
+/// Extract every wikilink (`[[t]]`, `[[t|alias]]`) and markdown link
+/// (`[label](target)`) from `text`, in source order. Images (`![..]`) are
+/// excluded — they reference assets, not notes (the Markdown module handles
+/// them for display).
+pub fn links_in(text: str) -> Vec<LinkRef> {
+    let out = Vec.new<LinkRef>()
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let b = std.text.byte(text, i)
+        if b == 0x5bu8 && i + 1u64 < n && std.text.byte(text, i + 1u64) == 0x5bu8 {
+            let close = std.text.find_from(text, "]]", i + 2u64) catch { std.NotFound => n }
+            if close != std.u64.MAX && close < n {
+                let inner = text[i + 2u64..close]
+                let pipe = std.text.find_from(inner, "|", 0u64) catch { std.NotFound => std.u64.MAX }
+                if pipe != std.u64.MAX {
+                    out.push(LinkRef { start: i, end: close + 2u64, target: inner[0..pipe].clone(), alias: inner[pipe + 1u64..].clone(), remote: false })
+                } else {
+                    out.push(LinkRef { start: i, end: close + 2u64, target: inner.clone(), alias: "", remote: false })
+                }
+                i = close + 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if b == 0x5bu8 {
+            let label_close = std.text.find_from(text, "](", i + 1u64) catch { std.NotFound => n }
+            if label_close != std.u64.MAX && label_close < n {
+                let paren = std.text.find_from(text, ")", label_close + 2u64) catch { std.NotFound => n }
+                if paren != std.u64.MAX && paren < n {
+                    let target = text[label_close + 2u64..paren]
+                    out.push(LinkRef { start: i, end: paren + 1u64, target: target.clone(), alias: text[i + 1u64..label_close].clone(), remote: link_is_remote(target) })
+                    i = paren + 1u64
+                    continue
+                }
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    return out
+}
+
+/// Resolve a link target to a vault-relative path. Candidate spellings first
+/// (as written, then extension-less wikilinks gaining `.md`/`.markdown`), each
+/// exact then case-insensitive; finally a case-insensitive basename match
+/// (first hit wins). `rels` is in vault order.
+pub fn link_resolve(rels: Vec<str>, target: str) -> Option<str> {
+    let norm = std.path.normalize(target)
+    let cands = Vec.with_capacity<str>(3)
+    cands.push(norm.clone())
+    cands.push(std.text.concat(norm, ".md"))
+    cands.push(std.text.concat(norm, ".markdown"))
+    for cand in cands {
+        for rel in rels {
+            if rel == cand { return .Some(rel.clone()) }
+        }
+    }
+    let lower_target = text_lower_ascii(norm)
+    for rel in rels {
+        if text_lower_ascii(rel) == lower_target { return .Some(rel.clone()) }
+    }
+    let base = std.path.file_name(norm) catch { std.NotFound => norm }
+    let lower_base = text_lower_ascii(base)
+    // Basename match compares STEMS (Obsidian links notes without extension).
+    let base_stem = text_lower_ascii(strip_md_ext(base))
+    for rel in rels {
+        let rel_base = std.path.file_name(rel) catch { std.NotFound => rel }
+        if text_lower_ascii(rel_base) == lower_base { return .Some(rel.clone()) }
+        if text_lower_ascii(strip_md_ext(rel_base)) == base_stem { return .Some(rel.clone()) }
+    }
+    return .None
+}
+
+/// Strip a trailing `.md`/`.markdown` (case-insensitive) for stem matching.
+priv fn strip_md_ext(s: str) -> str {
+    let lower = text_lower_ascii(s)
+    if lower.ends_with(".md") && lower.len() > 3u64 { return s[0..s.len() - 3u64] }
+    if lower.ends_with(".markdown") && lower.len() > 9u64 { return s[0..s.len() - 9u64] }
+    return s.clone()
+}
+
+/// Rewrite every reference to `from_rel` inside one document's text to
+/// `to_rel` (wikilinks keep their alias; markdown links keep their label and
+/// become vault-relative). References that resolve to `from_rel` (exact or
+/// case-insensitive) are rewritten; remote links never are.
+pub fn links_rewrite(text: str, from_rel: str, to_rel: str) -> str {
+    let refs = links_in(text)
+    if refs.len() == 0u64 { return text.clone() }
+    let rels = Vec.with_capacity<str>(1)
+    rels.push(from_rel.clone())
+    let out = std.text.with_capacity(text.len())
+    let cursor = 0u64
+    for r in refs {
+        if r.remote { continue }
+        let resolved = link_resolve(rels, r.target)
+        if resolved is .None { continue }
+        let .Some(res) = resolved else { continue }
+        if res != from_rel && text_lower_ascii(res) != text_lower_ascii(from_rel) { continue }
+        if r.start < cursor { continue }
+        std.text.push(mut out, text[cursor..r.start])
+        // Wikilink form stays wikilink; markdown form keeps `[label](rel)`.
+        if std.text.byte(text, r.start) == 0x5bu8 && r.end > r.start + 1u64 && std.text.byte(text, r.start + 1u64) == 0x5bu8 {
+            std.text.push(mut out, "[[")
+            std.text.push(mut out, to_rel)
+            if r.alias.len() > 0u64 {
+                std.text.push(mut out, "|")
+                std.text.push(mut out, r.alias)
+            }
+            std.text.push(mut out, "]]")
+        } else {
+            std.text.push(mut out, "[")
+            std.text.push(mut out, r.alias)
+            std.text.push(mut out, "](")
+            std.text.push(mut out, to_rel)
+            std.text.push(mut out, ")")
+        }
+        cursor = r.end
+    }
+    std.text.push(mut out, text[cursor..])
+    return out
+}
+
+/// Rewrite links across the whole vault (the rename/link gate): every Markdown
+/// file whose text references `from_rel` is rewritten in place. Returns the
+/// number of documents changed.
+pub fn links_rewrite_vault(root: str, from_rel: str, to_rel: str) -> u64 needs { std.sys.Fs } {
+    let nodes = vault_scan(root)
+    let changed = 0u64
+    for node in nodes {
+        if node.is_dir { continue }
+        let abs = std.path.join(root, node.rel)
+        let text = std.sys.Fs.read_text(abs) catch {
+            std.sys.IoError => ""
+            std.Malformed => ""
+        }
+        let rewritten = links_rewrite(text, from_rel, to_rel)
+        if rewritten != text {
+            let _ = write_file_atomic(abs, rewritten)
+            changed += 1u64
+        }
+    }
+    return changed
+}
+
+/// Which documents reference `target_rel` (backlinks), in corpus order.
+pub fn backlinks_in(docs: Vec<(str, str)>, target_rel: str) -> Vec<str> {
+    let rels = Vec.new<str>()
+    for (rel, _) in docs { rels.push(rel.clone()) }
+    let out = Vec.new<str>()
+    for (rel, text) in docs {
+        let refs = links_in(text)
+        for r in refs {
+            if r.remote { continue }
+            if link_resolve(rels, r.target) is .Some(res) {
+                let .Some(res2) = link_resolve(rels, r.target) else { continue }
+                if res2 == target_rel {
+                    out.push(rel.clone())
+                    break
+                }
+            }
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Tags
+// ---------------------------------------------------------------------------
+
+/// Membership for small string sets (Vec has no `.contains` at 0.0.26).
+priv fn vec_has(xs: Vec<str>, x: str) -> bool {
+    for v in xs {
+        if v == x { return true }
+    }
+    return false
+}
+
+/// Every tag in one document: frontmatter `tags:` entries plus inline `#tag`
+/// occurrences outside code fences (a `#tag` inside a fence is literal; code
+/// spans consume their range in `md_spans`, so tags there never surface).
+/// Duplicates collapse; order is first-seen.
+pub fn tags_in(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let fm = fm_parse(text)
+    for (k, v) in fm.fields {
+        if k != "tags" && k != "Tags" { continue }
+        for item in fm_list(v) {
+            let clean = std.text.trim(item)
+            let stripped = if clean.starts_with("#") { std.text.trim(clean[1..]) } else { clean.clone() }
+            if stripped.len() == 0u64 { continue }
+            if !vec_has(out, stripped) { out.push(stripped) }
+        }
+    }
+    let blocks = md_blocks(text)
+    for bi in 0..blocks.len() {
+        let blk = blocks[bi]
+        if blk.kind is .CodeFence { continue }
+        let spans = md_spans(text, blk.start, blk.end)
+        for sp in spans {
+            match sp.kind {
+                .Tag { name } => {
+                    if name.len() > 0u64 && !vec_has(out, name) { out.push(name.clone()) }
+                }
+                _ => ()
+            }
+        }
+    }
+    return out
+}
+
+/// The vault's tag index: tag → document rels (first-seen order preserved).
+pub fn tag_index(docs: Vec<(str, str)>) -> Vec<(str, Vec<str>)> {
+    let out = Vec.new<(str, Vec<str>)>()
+    for (rel, text) in docs {
+        for tag in tags_in(text) {
+            let found = false
+            for ti in 0..out.len() {
+                if out[ti].0 == tag {
+                    out[ti].1.push(rel.clone())
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                let rels = Vec.with_capacity<str>(1)
+                rels.push(rel.clone())
+                out.push((tag.clone(), rels))
+            }
+        }
+    }
+    return out
+}

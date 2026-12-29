@@ -179,6 +179,21 @@ pub fn DocumentRegistry.set_fingerprint(mut r: DocumentRegistry, id: u64, finger
     r.records[i].fingerprint = fingerprint
 }
 
+/// Repoint a record at a new canonical path + kind (the rename transaction:
+/// the file moved on disk; the registry follows so dedup and saves stay
+/// truthful). The buffer is untouched — one owner, one undo.
+pub fn DocumentRegistry.rename_path(mut r: DocumentRegistry, id: u64, new_path: str, move new_kind: DocumentKind) {
+    let i = r.index_of(id)
+    if i == std.u64.MAX { return }
+    let canon = std.path.normalize(new_path)
+    r.records[i].identity.path = canon.clone()
+    r.records[i].identity.kind = new_kind
+    let n = r.by_path.len()
+    for k in 0..n {
+        if r.by_path[k].1 == id { r.by_path[k].0 = canon.clone() }
+    }
+}
+
 /// Close a document: retire its record and path alias. Views holding panes of
 /// it stop rendering (their `pane_live` goes false with the book).
 pub fn DocumentRegistry.close(mut r: DocumentRegistry, id: u64) {

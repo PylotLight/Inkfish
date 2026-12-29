@@ -219,3 +219,117 @@ via edit_document"*).
 - **File panels + a real round-trip in the live app** — the panels compile/link but
   a modal NSOpenPanel is not driven under the screen lock; the open→read→edit→save
   policy is covered by the core's MemFs tests, not by a live picker interaction.
+
+## L2 — Notes desktop (`inkfish_core` + `apps/mac`) — 30 December 2026
+
+Branch `feat/blood-live-workbench`. The L2 row of `docs/INKFISH_LIVE_WORKBENCH.md`
+§5: **Folio-derived raw/preview then live inline Markdown, vault tree, links,
+tags, search and safe autosave; daily/inbox capture after basic editor parity**
+(L1 shipped the parity). Toolchain unchanged: Blood 0.0.26 (#26b18274, release
+`5e39bf1d`), arm64 macOS 27.3.1, CLT SDK 27.3, clang 21.0.0.
+
+### The four exit gates — how each passes
+
+1. **Copied vault byte/hash round-trip.** `vault_copy_in` reads the source,
+   writes a uniquely-named note (`vault_unique_rel`: `note.md` → `note 2.md` on
+   collision), then verifies the copy reads back byte-identical. Hash: the stat
+   `fingerprint` mixes inode/mtime, so two copies of identical bytes differ there
+   by design — the round-trip hash is `content_hash` (SipHash via `str.hash()`);
+   the original is untouched (test asserts all three).
+2. **Rename/link tests.** `vault_rename` (atomic move, parent dirs created) +
+   `links_rewrite_vault` rewrites every reference across the vault
+   (`[[b]]`, `[[b|alias]]`, `[x](b.md)`; remote links never touched) and
+   `DocumentRegistry.rename_path` repoints the record so dedup/saves stay
+   truthful. Link resolution is Obsidian's order: exact rel → extension-less
+   wikilinks gaining `.md`/`.markdown` → case-insensitive → basename → stem.
+3. **Same buffer reused in code editor and Markdown source/preview.** One
+   `SharedDocument` book per file: the Notes source editor renders it, the
+   preview renders `md_render(s.active_text)` over the same committed bytes
+   (headless test: source text == preview input; switching the doc to Live and
+   reading the code editor returns the identical text at the identical rev).
+4. **External edit accepted safely.** `external_decision`: unchanged fingerprint
+   = no-op; clean buffer = reload via `Edit.Replace` (caret 0, `mark_saved`);
+   dirty buffer = conflict — the user's text is kept and the status reports it,
+   never clobbered (test drives both).
+
+### What ships
+
+| File | Role |
+| ---- | ---- |
+| `core/markdown.blood` | Block parser (`md_blocks`: frontmatter, headings, hr, quotes, fences, lists, tasks, tables, paragraphs — unrecognised lines fall through to Paragraph, **nothing stripped**), inline spans (`md_spans`: code/bold/italic/strike/links/wikilinks/Obsidian+markdown images/tags, source spans kept), frontmatter (`fm_parse`/`fm_list`/`fm_stringify`, ported from `src/main/vault/frontmatter.ts`), and the preview render model (`md_render` → styled `MdSeg` lines with per-line click targets) |
+| `core/vault.blood` | Vault tree (`vault_scan`: BFS, hidden skipped, Markdown allowlist, dirs-first ci-sorted), the v1 `vault_manifest` (allowed files + fingerprint + size only), `vault_copy_in`/`vault_unique_rel`/`vault_rename`, `content_hash`, and the external-edit policy (`external_decision`) |
+| `core/links.blood` | `links_in` (wikilinks + relative/remote links), `link_resolve`, `links_rewrite`/`links_rewrite_vault` (the rename gate), `backlinks_in`, `tags_in` (frontmatter + inline, fences excluded), `tag_index` |
+| `core/search.blood` | `search_docs` (ci line scan, capped, snippets), `vault_corpus` — the FTS stand-in until sync (L4) |
+| `core/autosave.blood` | Synchronous port of the `src/shared/autosave.ts` contract: 400 ms debounce, newest-text-only, on-disk skip (no churn), failed writes stay pending, `note_saved` drops pending only when it is the text that landed (the dirty race), `rename` carries pending + baseline, `flush_all` for quit |
+| `core/capture.blood` | `capture_paths`/`day_name`/`hhmm` (wall clock, not UTC — the Melbourne lesson), `ensure_daily` (frontmatter-only empty page), `append_daily_entry` (`- HH:MM text` bullets), `new_inbox_note` (slug-stamped staging note), `slugify` |
+| `core/registry.blood` | `DocumentRegistry.rename_path` (the rename transaction; buffer untouched) |
+| `core/commands.blood` | `vault.open`, `file.rename`, `notes.capture_inbox` registered |
+| `apps/mac/main.blood` | Notes rail = vault tree + search box/hits (`draw_vault_rail`); Notes preview = rendered Markdown (`draw_markdown_preview`: per-segment styles via `View.style`, link rows `on_click` → `OpenLink` resolve/open, remote links reported not fetched); `tick_l2` per loop iteration (active-text refresh from the Decl, autosave schedule/due/write, throttled external guard); `flush_autosave_quit` before `sh.close`; quick capture (⌘⇧Space daily, palette inbox); rename (⌘ palette); `INKFISH_VAULT` env parity; ⌘⇧O Open Vault, ⌘⇧F search |
+| `core/{markdown,vault,autosave}_tests.blood`, `apps/mac/app_tests.blood` | 37 new headless tests (MemFs/Clock.Test): the four gates + parser/spans/render/frontmatter, tree/manifest/copy/rename/links/tags/search, the full autosave contract, capture, and the app-level same-buffer/external/autosave/vault-rail tests |
+| `fixtures/vault/` | The planned fixture set (README status updated): frontmatter, wikilinks + backlinks, relative links, tasks, quotes, fence, table, Obsidian + markdown images, hidden dir, non-Markdown file |
+
+### Modules reused vs written
+
+- **Reused — Blood std:** `std.sys.Fs` (`list`/`rename`/`exists`/`read_text`/
+  `write_atomic`/`make_dir_all`/`stat`), `std.sys.MemFs` + `std.sys.Clock.Test`
+  (tests), `std.time` (`local`/`format_date`/`format_rfc3339`/`Timer`/`wall_ns`),
+  `std.text` (find/trim/concat/interpolation), `std.Vec.sort_by`, `str.hash()`.
+- **Reused — Blood `ui` 0.0.26:** `View.style`/`Font.sized`/`FACE_MONO` (the
+  preview's typography), `View.text`/`row`/`scroll`/`on_click`, `ui.doc.Edit`,
+  `Scene.edit_document`, `TextField`/`FieldChange` (the search box).
+- **Reused — vendored `fishkit_ui`:** `text_input`, `list_row`, `symbol_button`,
+  `section_label`, `body_label`, `truncate_label`, `palette`.
+- **Reused — `inkfish_core` L1:** registry/storage/session/commands unchanged
+  except `rename_path` + three commands.
+- **Ported from the TS oracle (shapes, not code):** `autosave.ts` (contract),
+  `vault/{frontmatter,paths,daily,inbox}.ts` (frontmatter, staging rels,
+  wall-clock day notes, slugified inbox names), `livePreview.ts` (block/inline
+  recognition order). Folio itself is not vendored — the workbench shape came
+  from the spec + the oracle, per the L1 decision.
+- **Written this slice:** the six new core modules + their tests, the app's L2
+  wiring, `fixtures/vault/`.
+
+### Measurements (this machine, not donor numbers)
+
+| Check | Result |
+| ----- | ------ |
+| `bash build.sh build` / `audit` | **ok** — binary + audit unchanged (lock origin, vendored digests) |
+| `bash build.sh test` | **76/76 passed** (37 new: 22 core L2 + 3 app L2 + 2 measured) |
+| Preview projection cost | **47 518-byte synthetic note → 1 956 rendered lines in 3 ms** (full `md_render`, measured in-test; a typical 2 KB note is a fraction of that) |
+| Search cost | **100-doc corpus in < 1 ms** (measured in-test) |
+| Autosave | 400 ms debounce by contract; the tick reschedules only on text change, so an idle dirty buffer lands exactly one debounce after the last keystroke (test forces the clock) |
+| External guard | 500 ms throttle; clean reload + dirty conflict both driven headlessly |
+| Live window | PID 12517 with `INKFISH_VAULT=out/test-vault`: healthy, empty stderr, **~87 MB RSS**, 1180×760 (CGWindowList w1855) |
+
+### Design notes worth keeping
+
+- **The preview is a projection, never a writer.** `md_render` runs over the
+  editor's committed bytes (`s.active_text`, refreshed from the scene's `Decl`
+  every tick — the only text read path at 0.0.26). Consequence, measured not
+  hidden: the preview lags the editor by **one frame** while typing.
+- **Autosave covers the active doc.** Non-active dirty docs' text is not
+  readable (no public book accessor at 0.0.26), so only the active doc is
+  scheduled; the rest stay dirty-visible until opened. Flush-on-quit writes the
+  active doc's pending text before `sh.close()`.
+- **`Scene.control` finds interactive nodes only** — plain layout cols are not
+  controls; the tests therefore assert the *link rows* (which carry `on_click`)
+  and the vault file rows, not the containers.
+- **Quick capture is a placeholder bullet** (`- HH:MM capture` appended to
+  today's note, which then opens) — the oracle's capture popover with an input
+  field is deferred; the daily/inbox plumbing it needs is in place.
+
+### Not verified (carried forward)
+
+- **No pixel capture** — screen still locked, window on another Space (same as
+  L1); the render is verified headlessly and the live window by process health +
+  CGWindowList. Re-shoot on unlock.
+- **Live panel interactions** — Open Vault / Rename / the search box are
+  panel/field driven; under the lock they are exercised headlessly (MemFs), not
+  by a modal NSOpenPanel click-through.
+- **Cmd-shortcut key cases** (carried from L1) — ⌘⇧O / ⌘⇧F / ⌘⇧Space bindings
+  assume the reported char case tracks Shift; not observed end-to-end live.
+- **Caret / selection paint, click-to-position, Up/Down nav** (carried from L1)
+  — still open; the preview's click-to-open links are wired but not driven live.
+- **Image assets** — `![..](..)` / `![[..]]` parse and render as labelled
+  placeholders; actual image loading/resizing (the oracle's `ImageWidget`) waits
+  for the asset pipeline.

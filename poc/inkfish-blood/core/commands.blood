@@ -106,6 +106,15 @@ pub fn cmd_discard_scratch() -> Command {
 pub fn cmd_move_to_vault() -> Command {
     Command { id: "scratch.move_to_vault", title: "Move to Vault…", modes: MODE_SCRATCH, shortcut: "" }
 }
+pub fn cmd_vault_open() -> Command {
+    Command { id: "vault.open", title: "Open Vault Folder…", modes: MODE_NOTES, shortcut: "Cmd+Shift+O" }
+}
+pub fn cmd_rename_file() -> Command {
+    Command { id: "file.rename", title: "Rename… (rewrites links)", modes: MODE_NOTES, shortcut: "" }
+}
+pub fn cmd_capture_inbox() -> Command {
+    Command { id: "notes.capture_inbox", title: "New Inbox Note", modes: MODE_ALL, shortcut: "" }
+}
 
 /// The default L1 command set, in palette order.
 pub fn CommandRegistry.default() -> CommandRegistry {
@@ -122,6 +131,9 @@ pub fn CommandRegistry.default() -> CommandRegistry {
     r.register(cmd_toggle_preview())
     r.register(cmd_search_vault())
     r.register(cmd_new_terminal())
+    r.register(cmd_vault_open())
+    r.register(cmd_rename_file())
+    r.register(cmd_capture_inbox())
     r.register(cmd_mode_notes())
     r.register(cmd_mode_live())
     r.register(cmd_mode_scratch())

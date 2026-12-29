@@ -13,7 +13,7 @@ priv fn app_on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
 }
 
 test "focused editor input becomes editor messages" {
-    provide { Panels, std.sys.MemFs } {
+    provide { Panels, std.sys.MemFs, std.sys.Clock.Test } {
         let s = AppState.new(0u64)
         ensure_active_pane(mut s)
         let w = ui.Scene.open_in<Msg>(WIN, CAP, 1180.0, 760.0)
@@ -73,16 +73,18 @@ test "the workbench draws: rail, tabs, editor and status all declare" {
     // The whole workbench is exposed to accessibility.
     assert w.a11y_count() > 0u64
 
-    // The preview split mounts a SECOND view of the same book (per-view state),
-    // so the palette's Toggle Preview is a real projection, not a dead button.
+    // The Notes preview renders the SAME buffer's Markdown (a projection of
+    // the editor's committed bytes), so Toggle Preview is a real view. The
+    // link row ("item [[note]]" → target "note") is the interactive control;
+    // plain display rows carry no action.
     s.session.notes.split_preview = true
-    ensure_preview_pane(mut s)
+    s.active_text = "# Heading\n\n- item [[note]]\n"
+    let _ = dbg("md_render lines = ${inkfish_core.md_render(s.active_text).len()}")
     w.invalidate()
     let _ = w.step_with(s, mut sh, text, workbench_draw)
-    let preview_field = ui.key("root").child("body").child("editor_slot").child("preview")
-    assert w.control(preview_field) is Option.Some(_)
-    let preview_text = read_field_text(w, preview_field)
-    assert preview_text.len() > 0u64
+    let preview_slot = ui.key("root").child("body").child("editor_slot")
+    let link_row = preview_slot.child("preview").child("preview_body").child("pl_1")
+    assert w.control(link_row) is Option.Some(_)
 }
 
 test "mode switch keeps the seeded tab and its dirty text across modes" {
@@ -114,4 +116,137 @@ test "mode switch keeps the seeded tab and its dirty text across modes" {
     let _ = w.step_with(s, mut sh, text, workbench_draw)
     let rendered = read_field_text(w, editor_field())
     assert rendered.contains("EDITED")
+}
+
+test "the same buffer backs the Markdown source, the rendered preview and the code editor" {
+    provide { Panels, std.sys.MemFs } {
+        let _ = inkfish_core.write_file_atomic("/v/note.md", "# Title\n\nbody [[x]]\n")
+        let s = AppState.new(0u64)
+        open_path(mut s, "/v/note.md")
+        ensure_active_pane(mut s)
+        let w = ui.Scene.open_in<Msg>(WIN, CAP, 1180.0, 760.0)
+        let sh = ui.Window.headless(theme())
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let doc = s.session.notes.active
+        assert doc != 0u64
+        // The source editor shows the file's bytes…
+        let src = read_field_text(w, editor_field())
+        assert src.contains("# Title")
+        // …the preview renders the SAME bytes (one revision, display model):
+        // the "body [[x]]" line is the interactive link row.
+        s.active_text = src.clone()
+        s.session.notes.split_preview = true
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let preview_row = ui.key("root").child("body").child("editor_slot")
+            .child("preview").child("preview_body").child("pl_1")
+        assert w.control(preview_row) is Option.Some(_)
+        // The CODE editor (Live mode) is the same book at the same revision.
+        let rev = inkfish_core.DocumentRegistry.revision(s.reg, doc)
+        s.session.mode = .Live
+        s.session.live.tab_ids.push(doc)
+        s.session.live.active = doc
+        ensure_active_pane(mut s)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let code = read_field_text(w, editor_field())
+        assert code == src.clone()
+        assert inkfish_core.DocumentRegistry.revision(s.reg, doc) == rev
+    }
+}
+
+test "external edits reload a clean buffer; a dirty one conflicts and autosaves after the debounce" {
+    provide { Panels, std.sys.MemFs, std.sys.Clock.Test } {
+        let _ = inkfish_core.write_file_atomic("/v/note.md", "original\n")
+        let s = AppState.new(0u64)
+        open_path(mut s, "/v/note.md")
+        ensure_active_pane(mut s)
+        let w = ui.Scene.open_in<Msg>(WIN, CAP, 1180.0, 760.0)
+        let sh = ui.Window.headless(theme())
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let doc = s.session.notes.active
+        // Seed active_text from the rendered field (what the live loop does).
+        s.active_text = read_field_text(w, editor_field())
+        s.last_ext_check_ms = 0u64
+        // Clean + external change → the buffer reloads. (Clock.Test freezes
+        // wall time; advance it past the 500 ms external-check throttle.)
+        let _ = inkfish_core.write_file_atomic("/v/note.md", "changed externally\n")
+        std.sys.Clock.Test.advance(std.time.millis(500))
+        let _ = tick_l2(mut s, mut w)
+        assert !inkfish_core.DocumentRegistry.is_dirty(s.reg, doc)
+        assert s.active_text == "changed externally\n"
+        // Dirty + external change → the buffer is kept (conflict, never clobbered).
+        editor_insert(mut s, mut w, "mine")
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        s.active_text = read_field_text(w, editor_field())
+        let _ = inkfish_core.write_file_atomic("/v/note.md", "theirs\n")
+        s.last_ext_check_ms = 0u64
+        std.sys.Clock.Test.advance(std.time.millis(500))
+        let _ = tick_l2(mut s, mut w)
+        assert inkfish_core.DocumentRegistry.is_dirty(s.reg, doc)
+        let kept = read_field_text(w, editor_field())
+        assert kept.contains("mine")
+        // Let the 400 ms debounce expire (the live clock would need the wait).
+        let np = s.saver.pending.len()
+        for k in 0..np { s.saver.pending[k].scheduled_ms = 0u64 }
+        let _ = tick_l2(mut s, mut w)
+        let disk = std.sys.Fs.read_text("/v/note.md") catch {
+            std.sys.IoError => ""
+            std.Malformed => ""
+        }
+        assert disk.contains("mine")
+        assert !inkfish_core.DocumentRegistry.is_dirty(s.reg, doc)
+    }
+}
+
+test "the vault tree, search and daily capture drive the Notes rail" {
+    provide { Panels, std.sys.MemFs, std.sys.Clock.Test } {
+        let _ = inkfish_core.write_file_atomic("/v/notes/alpha.md", "# Alpha\n\nfindme here\n")
+        let _ = inkfish_core.write_file_atomic("/v/notes/beta.md", "# Beta\n")
+        let _ = inkfish_core.write_file_atomic("/v/.obsidian/x.json", "{}")
+        let s = AppState.new(0u64)
+        s.vault_root = "/v"
+        s.session.vault_roots.push("/v")
+        vault_refresh(mut s)
+        // The tree: the notes dir + both md files; .obsidian excluded.
+        assert s.vault_nodes.len() >= 3u64
+        let saw_alpha = false
+        let saw_hidden = false
+        for node in s.vault_nodes {
+            if node.rel == "notes/alpha.md" { saw_alpha = true }
+            if node.name.starts_with(".obsidian") { saw_hidden = true }
+        }
+        assert saw_alpha && !saw_hidden
+        // Search over the vault corpus.
+        s.search_query = "findme"
+        search_refresh(mut s)
+        assert s.search_hits.len() == 1u64
+        assert s.search_hits[0].rel == "notes/alpha.md"
+        // Quick capture appends to today's day note.
+        capture_daily(mut s)
+        let day = inkfish_core.day_name(std.time.wall_ns())
+        let disk = std.sys.Fs.read_text(std.path.join(std.path.join("/v", "daily"), std.text.concat(day, ".md"))) catch {
+            std.sys.IoError => ""
+            std.Malformed => ""
+        }
+        assert disk.contains("capture")
+        // The rail declares the vault tree rows.
+        ensure_active_pane(mut s)
+        let w = ui.Scene.open_in<Msg>(WIN, CAP, 1180.0, 760.0)
+        let sh = ui.Window.headless(theme())
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let vault_rail = ui.key("root").child("body").child("rail").child("vault_rail")
+        let saw_row = false
+        for k in 0..s.vault_nodes.len() {
+            let node = s.vault_nodes[k]
+            if !node.is_dir && w.control(vault_rail.child("vfile_${k}")) is Option.Some(_) {
+                saw_row = true
+            }
+        }
+        assert saw_row
+    }
 }

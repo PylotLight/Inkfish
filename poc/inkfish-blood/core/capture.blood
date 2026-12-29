@@ -1,0 +1,152 @@
+/// Daily and inbox capture — design §5 L2 ("Add daily/inbox capture after
+/// basic editor parity") ported from `src/main/vault/{daily,inbox}.ts` and
+/// `paths.ts`: the vault holds finalised outputs; raw captures and day-log
+/// scratch live in staging folders (`daily/`, `inbox/`) under the vault root
+/// for the PoC (the TS oracle keeps them in app data; the shape is the same).
+///
+/// A day log follows the WALL CLOCK, not UTC (Melbourne's 11am lesson). The
+/// first capture of a day creates the file (frontmatter only — an empty page,
+/// no title H1, no filler); entries append as compact plain bullets.
+namespace inkfish_core
+
+pub struct CapturePaths {
+    pub root: str
+    pub daily_dir: str
+    pub inbox_dir: str
+}
+
+pub fn capture_paths(root: str) -> CapturePaths {
+    CapturePaths {
+        root: root.clone()
+        daily_dir: std.path.join(root, "daily")
+        inbox_dir: std.path.join(root, "inbox")
+    }
+}
+
+/// Local calendar day (YYYY-MM-DD) for a wall-clock instant — the oracle's
+/// `localDay`, via `std.time.local` (zone offset from the Clock service).
+pub fn day_name(ts_ns: i64) -> str needs { std.sys.Clock } {
+    let dt = std.time.local(std.time.Timestamp { ns: ts_ns }) catch {
+        std.sys.IoError => std.time.DateTime { date: std.time.Date { year: 1970i32, month: 1u8, day: 1u8 }, time: std.time.TimeOfDay { hour: 0u8, minute: 0u8, second: 0u8, nano: 0u32 } }
+    }
+    return std.time.format_date(dt.date)
+}
+
+/// Local HH:MM for a wall-clock instant (the daily-entry timestamp).
+pub fn hhmm(ts_ns: i64) -> str needs { std.sys.Clock } {
+    let dt = std.time.local(std.time.Timestamp { ns: ts_ns }) catch {
+        std.sys.IoError => std.time.DateTime { date: std.time.Date { year: 1970i32, month: 1u8, day: 1u8 }, time: std.time.TimeOfDay { hour: 0u8, minute: 0u8, second: 0u8, nano: 0u32 } }
+    }
+    let t = dt.time
+    let out = std.text.with_capacity(5)
+    std.text.push(mut out, digit(t.hour.to_u64() / 10u64))
+    std.text.push(mut out, digit(t.hour.to_u64() % 10u64))
+    std.text.push(mut out, ":")
+    std.text.push(mut out, digit(t.minute.to_u64() / 10u64))
+    std.text.push(mut out, digit(t.minute.to_u64() % 10u64))
+    return out
+}
+
+priv fn digit(v: u64) -> str {
+    return std.text.from_scalar((0x30u64 + v % 10u64).to_u32())
+}
+
+pub fn daily_rel(day: str) -> str {
+    return std.text.concat("daily/", std.text.concat(day, ".md"))
+}
+
+/// Ensure today's day note exists (frontmatter only — an empty page). Returns
+/// true when the file was created by this call.
+pub fn ensure_daily(paths: view CapturePaths, ts_ns: i64) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
+    let day = day_name(ts_ns)
+    if day.len() == 0u64 { return .None }
+    let abs = std.path.join(paths.root, daily_rel(day))
+    let exists = std.sys.Fs.exists(abs) catch { std.sys.IoError => false }
+    if exists { return .Some(false) }
+    let _ = std.sys.Fs.make_dir_all(paths.daily_dir) catch { std.sys.IoError => () }
+    let pairs = Vec.with_capacity<(str, str)>(2)
+    pairs.push(("kind", "daily"))
+    pairs.push(("created", std.time.format_rfc3339(std.time.Timestamp { ns: ts_ns })))
+    let written = write_file_atomic(abs, fm_stringify(pairs))
+    if written is .None { return .None }
+    return .Some(true)
+}
+
+/// Append a compact plain-bullet entry (`- HH:MM text`) to today's day note,
+/// creating the file on first use. Returns the day note's vault-relative path.
+pub fn append_daily_entry(paths: view CapturePaths, ts_ns: i64, entry: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let text = std.text.trim(entry)
+    if text.len() == 0u64 { return .None }
+    let day = day_name(ts_ns)
+    if day.len() == 0u64 { return .None }
+    let rel = daily_rel(day)
+    let abs = std.path.join(paths.root, rel)
+    let created = ensure_daily(paths, ts_ns)
+    if created is .None { return .None }
+    let existing = std.sys.Fs.read_text(abs) catch {
+        std.sys.IoError => ""
+        std.Malformed => ""
+    }
+    let stamp = hhmm(ts_ns)
+    let line = std.text.concat("- ", std.text.concat(stamp, std.text.concat(" ", text)))
+    let out = std.text.with_capacity(existing.len() + line.len() + 2u64)
+    std.text.push(mut out, existing)
+    if existing.len() > 0u64 && !existing.ends_with("\n") { std.text.push(mut out, "\n") }
+    std.text.push(mut out, line)
+    std.text.push(mut out, "\n")
+    let written = write_file_atomic(abs, out)
+    if written is .None { return .None }
+    return .Some(rel)
+}
+
+/// A new inbox note: `inbox/<YYYYMMDD-HHMM>-<slug>.md` with frontmatter. The
+/// inbox is staging — raw captures, never finalised outputs. Returns the rel.
+pub fn new_inbox_note(paths: view CapturePaths, ts_ns: i64, title: str, body: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let day = day_name(ts_ns)
+    if day.len() == 0u64 { return .None }
+    let stamp = std.text.replace(day, "-", "")
+    let clock = std.text.replace(hhmm(ts_ns), ":", "")
+    let slug = slugify(title)
+    let name = std.text.concat(stamp, std.text.concat("-", std.text.concat(clock, std.text.concat("-", std.text.concat(slug, ".md")))))
+    let rel = std.text.concat("inbox/", name)
+    let abs = std.path.join(paths.root, rel)
+    let exists = std.sys.Fs.exists(abs) catch { std.sys.IoError => false }
+    if exists { return .Some(rel) }
+    let _ = std.sys.Fs.make_dir_all(paths.inbox_dir) catch { std.sys.IoError => () }
+    let pairs = Vec.with_capacity<(str, str)>(3)
+    pairs.push(("kind", "inbox"))
+    pairs.push(("created", std.time.format_rfc3339(std.time.Timestamp { ns: ts_ns })))
+    pairs.push(("title", title.clone()))
+    let text = fm_stringify(pairs)
+    std.text.push(mut text, body)
+    let written = write_file_atomic(abs, text)
+    if written is .None { return .None }
+    return .Some(rel)
+}
+
+/// Filesystem-safe slug (port of the oracle's `slugify`: lowercase, non-
+/// alphanumeric → "-", trimmed, capped).
+pub fn slugify(s: str) -> str {
+    let lower = text_lower_ascii(s)
+    let n = lower.len()
+    let out = std.text.with_capacity(n)
+    let last_dash = true
+    let i = 0u64
+    while i < n && out.len() < 48u64 {
+        let b = std.text.byte(lower, i)
+        if (b >= 0x61u8 && b <= 0x7au8) || (b >= 0x30u8 && b <= 0x39u8) {
+            std.text.push(mut out, std.text.from_scalar(b.to_u32()))
+            last_dash = false
+        } else if !last_dash {
+            std.text.push(mut out, "-")
+            last_dash = true
+        }
+        i += 1u64
+    }
+    // Trim a trailing dash and fall back to "untitled".
+    if out.len() == 0u64 { return "untitled" }
+    if std.text.byte(out, out.len() - 1u64) == 0x2du8 {
+        return out[0..out.len() - 1u64].clone()
+    }
+    return out
+}

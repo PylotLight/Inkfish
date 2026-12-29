@@ -1,0 +1,161 @@
+/// L2 autosave + capture tests: the 400 ms debounce contract (newest-text
+/// wins, on-disk skip, failed-write retry, dirty race, rename carry), and the
+/// daily/inbox capture ports (wall-clock day names, frontmatter-only day
+/// notes, bullet entries, inbox notes, slugs). MemFs + the default Clock.
+namespace inkfish_core
+
+test "schedule keeps only the newest text and due() honours the debounce" {
+    let a = AutoSaver.new()
+    AutoSaver.schedule(mut a, 7u64, "old".clone(), 0u64)
+    // Not due yet at 399 ms.
+    assert AutoSaver.due(mut a, 399u64, AUTOSAVE_DEBOUNCE_MS).len() == 0u64
+    // A newer schedule replaces the older text and restarts the clock.
+    AutoSaver.schedule(mut a, 7u64, "new".clone(), 100u64)
+    assert AutoSaver.due(mut a, 499u64, AUTOSAVE_DEBOUNCE_MS).len() == 0u64
+    assert AutoSaver.due(mut a, 500u64, AUTOSAVE_DEBOUNCE_MS).len() == 1u64
+    // The write uses the NEWEST text, never the stale one.
+    assert AutoSaver.take_write(a, 7u64) is .Some("new")
+    assert AutoSaver.busy(a)
+}
+
+test "note_saved clears the pending entry only when it is the text that landed" {
+    let a = AutoSaver.new()
+    AutoSaver.schedule(mut a, 1u64, "v1".clone(), 0u64)
+    AutoSaver.note_saved(mut a, 1u64, "v1".clone())
+    assert !AutoSaver.busy(a)
+    assert AutoSaver.on_disk_of(a, 1u64) is .Some("v1")
+    assert a.writes == 1u64
+    // The dirty race: a NEWER pending survives an older save landing.
+    AutoSaver.schedule(mut a, 1u64, "v2".clone(), 0u64)
+    AutoSaver.note_saved(mut a, 1u64, "v1".clone())
+    assert AutoSaver.busy(a)
+    assert AutoSaver.pending_of(a, 1u64) is .Some("v2")
+    assert AutoSaver.on_disk_of(a, 1u64) is .Some("v1")
+    // No churn: text already on disk is skipped by due().
+    AutoSaver.note_saved(mut a, 1u64, "v2".clone())
+    AutoSaver.schedule(mut a, 1u64, "v2".clone(), 0u64)
+    assert AutoSaver.due(mut a, 10_000u64, AUTOSAVE_DEBOUNCE_MS).len() == 0u64
+}
+
+test "a failed write keeps its text pending for the next flush" {
+    let a = AutoSaver.new()
+    AutoSaver.schedule(mut a, 3u64, "retry-me".clone(), 0u64)
+    let due_ids = AutoSaver.due(mut a, 500u64, AUTOSAVE_DEBOUNCE_MS)
+    assert due_ids.len() == 1u64
+    // The caller's write FAILS: no note_saved — the text is still pending.
+    assert AutoSaver.pending_of(a, 3u64) is .Some("retry-me")
+    // Next tick it is due again (nothing was lost).
+    assert AutoSaver.due(mut a, 1_000u64, AUTOSAVE_DEBOUNCE_MS).len() == 1u64
+    AutoSaver.note_saved(mut a, 3u64, "retry-me".clone())
+    assert !AutoSaver.busy(a)
+}
+
+test "flush_all drains every pending id (quit / tab switch)" {
+    let a = AutoSaver.new()
+    AutoSaver.schedule(mut a, 1u64, "a".clone(), 0u64)
+    AutoSaver.schedule(mut a, 2u64, "b".clone(), 0u64)
+    let ids = AutoSaver.flush_all(a)
+    assert ids.len() == 2u64
+    AutoSaver.cancel(mut a, 1u64)
+    assert AutoSaver.pending_of(a, 1u64) is .None
+    assert AutoSaver.pending_of(a, 2u64) is .Some("b")
+}
+
+test "rename carries pending text and the on-disk baseline to the new id" {
+    let a = AutoSaver.new()
+    AutoSaver.note_saved(mut a, 1u64, "disk-v1".clone())
+    AutoSaver.schedule(mut a, 1u64, "pending-v2".clone(), 0u64)
+    AutoSaver.rename(mut a, 1u64, 2u64)
+    assert AutoSaver.pending_of(a, 1u64) is .None
+    assert AutoSaver.pending_of(a, 2u64) is .Some("pending-v2")
+    assert AutoSaver.on_disk_of(a, 2u64) is .Some("disk-v1")
+    assert AutoSaver.on_disk_of(a, 1u64) is .None
+}
+
+test "day_name and hhmm format the local wall clock" {
+    provide { std.sys.Clock.Test } {
+    // 2026-12-30T12:34:56Z-ish instant; the exact day depends on the machine's
+    // zone, so assert the SHAPE and cross-day distinctness instead.
+    let base: i64 = 1_798_113_600_000_000_000 // 2027-01-04T09:00:00Z (fixed)
+    let d0 = day_name(base)
+    assert d0.len() == 10u64
+    let dashes = 0u64
+    let i = 0u64
+    while i < d0.len() {
+        if std.text.byte(d0, i) == 0x2du8 { dashes += 1u64 }
+        i += 1u64
+    }
+    assert dashes == 2u64
+    // 24h later is a different day name; the clock stamp is HH:MM.
+    assert day_name(base + 86_400_000_000_000i64) != d0
+    let h = hhmm(base)
+    assert h.len() == 5u64 && std.text.byte(h, 2u64) == 0x3au8
+    }
+}
+
+test "append_daily_entry creates the day note (frontmatter only) then appends bullets" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let paths = capture_paths("/v")
+        let base: i64 = 1_798_113_600_000_000_000
+        let created = ensure_daily(paths, base)
+        assert created is .Some(true)
+        // Second call: the file exists, nothing created.
+        assert ensure_daily(paths, base) is .Some(false)
+        let day = day_name(base)
+        let rel = append_daily_entry(paths, base, "first thought")
+        let .Some(relv) = rel else { assert false; return }
+        assert relv == std.text.concat("daily/", std.text.concat(day, ".md"))
+        let text = std.sys.Fs.read_text(std.path.join(std.path.join("/v", "daily"), std.text.concat(day, ".md"))) catch {
+            std.sys.IoError => ""
+            std.Malformed => ""
+        }
+        assert text.starts_with("---\n")
+        assert text.contains("kind: daily")
+        assert text.contains("- ")
+        assert text.contains("first thought")
+        // A second entry appends; the first survives.
+        let _ = append_daily_entry(paths, base, "second thought")
+        let text2 = std.sys.Fs.read_text(std.path.join(std.path.join("/v", "daily"), std.text.concat(day, ".md"))) catch {
+            std.sys.IoError => ""
+            std.Malformed => ""
+        }
+        assert text2.contains("first thought") && text2.contains("second thought")
+        // Empty entries are refused.
+        assert append_daily_entry(paths, base, "   ") is .None
+    }
+}
+
+test "new_inbox_note writes a frontmattered staging note with a stable slug name" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let paths = capture_paths("/v")
+        let base: i64 = 1_798_113_600_000_000_000
+        let rel = new_inbox_note(paths, base, "Hello World!", "raw capture")
+        // The name is tz-stable: derive it from the same clock helpers.
+        let day_digits = std.text.replace(day_name(base), "-", "")
+        let clock_digits = std.text.replace(hhmm(base), ":", "")
+        let want = std.text.concat("inbox/", std.text.concat(day_digits, std.text.concat("-", std.text.concat(clock_digits, "-hello-world.md"))))
+        let .Some(rel2) = rel else { assert false; return }
+        assert rel2 == want
+        let text = std.sys.Fs.read_text(std.path.join("/v", rel2)) catch {
+            std.sys.IoError => ""
+            std.Malformed => ""
+        }
+        assert text.starts_with("---\n")
+        assert text.contains("kind: inbox")
+        assert text.contains("title: Hello World!")
+        assert text.contains("raw capture")
+        // Idempotent: the same instant + title returns the same rel, one file.
+        let rel3 = new_inbox_note(paths, base, "Hello World!", "other")
+        let .Some(r3) = rel3 else { assert false; return }
+        assert r3 == rel2
+    }
+}
+
+test "slugify: lowercase, dash-joined, capped, untitled fallback" {
+    assert slugify("Hello World!") == "hello-world"
+    assert slugify("  Spaced   Out  ") == "spaced-out"
+    assert slugify("!!!") == "untitled"
+    assert slugify("a/b/c") == "a-b-c"
+    let long = slugify("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    assert long.len() <= 48u64
+}

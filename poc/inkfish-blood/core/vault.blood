@@ -1,0 +1,216 @@
+/// The vault service — design §2 "Vault service: Markdown + assets · atomic
+/// saves · FTS" and §5 L2 (vault tree, copied-vault round-trip, rename). The
+/// acceptance matrix's Scope row: "the v1 manifest contains only allowed vault
+/// files … A deliberate copy into vault creates a new note and original
+/// untouched."
+///
+/// Plain `.md` files are the source of truth; the tree is a read model rebuilt
+/// on demand (no index in L2). Hidden entries (`.obsidian/`, dotfiles) are
+/// skipped; the manifest allowlists Markdown only. Pure policy plus the
+/// filesystem effects; no UI.
+namespace inkfish_core
+
+// ---------------------------------------------------------------------------
+// The tree
+// ---------------------------------------------------------------------------
+
+pub struct VaultNode {
+    /// Vault-relative path ("", the root itself is not listed).
+    pub rel: str
+    pub name: str
+    pub is_dir: bool
+    /// Depth below the vault root (files inside a folder are 1+).
+    pub depth: u64
+}
+
+/// Allowed vault file: Markdown (case-insensitive `.md`/`.markdown`). Assets
+/// ride along in the tree under their folders but the MANIFEST lists Markdown
+/// only (design: "the v1 manifest contains only allowed vault files").
+pub fn vault_is_markdown(name: str) -> bool {
+    let lower = text_lower_ascii(name)
+    return lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+/// Should the tree show this entry? Directories always (tree shape); files only
+/// when allowed. Hidden entries (leading '.') are skipped everywhere.
+pub fn vault_shown(name: str, is_dir: bool) -> bool {
+    if name.len() == 0u64 { return false }
+    if std.text.byte(name, 0u64) == 0x2eu8 { return false }
+    return is_dir || vault_is_markdown(name)
+}
+
+/// Scan the vault into a display-ordered tree (BFS, each level sorted by name).
+/// Unreadable directories contribute nothing; the walk never follows symlinks
+/// into a loop (a symlinked dir is listed, not expanded — `Fs.list` semantics).
+pub fn vault_scan(root: str) -> Vec<VaultNode> needs { std.sys.Fs } {
+    let out = Vec.with_capacity<VaultNode>(64)
+    let root_norm = std.path.normalize(root)
+    let frontier = Vec.with_capacity<(str, u64)>(16)
+    frontier.push((root_norm.clone(), 0u64))
+    let cursor = 0u64
+    while cursor < frontier.len() {
+        let dir = frontier[cursor].0.clone()
+        let depth = frontier[cursor].1
+        cursor += 1u64
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError => Vec.new<std.sys.DirEntry>() }
+        // Collect shown entries, then sort by name (stable display order).
+        let parent_rel = dir_rel_of(root_norm, dir)
+        let shown = Vec.with_capacity<VaultNode>(entries.len())
+        for e in entries {
+            if !vault_shown(e.name, e.kind is .Dir) { continue }
+            let child_rel = if parent_rel.len() == 0u64 {
+                e.name.clone()
+            } else {
+                std.text.concat(std.text.concat(parent_rel, "/"), e.name)
+            }
+            shown.push(VaultNode {
+                rel: child_rel
+                name: e.name.clone()
+                is_dir: e.kind is .Dir
+                depth: depth + 1u64
+            })
+            if e.kind is .Dir {
+                frontier.push((std.path.join(dir, e.name), depth + 1u64))
+            }
+        }
+        std.Vec.sort_by(mut shown, node_order)
+        for node in move shown { out.push(node) }
+    }
+    return out
+}
+
+priv fn node_order(a: VaultNode, b: VaultNode) -> std.Ordering {
+    // Directories first, then case-insensitive name — the Obsidian order.
+    if a.is_dir != b.is_dir { return if a.is_dir { std.Ordering.Less } else { std.Ordering.Greater } }
+    return std.text.cmp(text_lower_ascii(a.name), text_lower_ascii(b.name))
+}
+
+/// The rel prefix for a directory's children: `dir` itself relative to the
+/// vault root ("" for the root).
+priv fn dir_rel_of(root_norm: str, dir: str) -> str {
+    if dir == root_norm { return "" }
+    return relative_to(dir, root_norm)
+}
+
+// ---------------------------------------------------------------------------
+// The manifest (allowed files only, with fingerprints)
+// ---------------------------------------------------------------------------
+
+pub struct VaultManifestEntry {
+    pub rel: str
+    pub fingerprint: u64
+    pub bytes: u64
+}
+
+pub struct VaultManifest {
+    pub entries: Vec<VaultManifestEntry>
+}
+
+/// The v1 manifest: every allowed Markdown file under `root`, in tree order,
+/// with its disk fingerprint and size. No hidden entries, no Live cache, no
+/// non-Markdown files (design §5 Scope row).
+pub fn vault_manifest(root: str) -> VaultManifest needs { std.sys.Fs } {
+    let nodes = vault_scan(root)
+    let entries = Vec.with_capacity<VaultManifestEntry>(nodes.len())
+    for node in nodes {
+        if node.is_dir { continue }
+        let abs = std.path.join(root, node.rel)
+        let fp = fingerprint_of(abs)
+        let st = std.sys.Fs.stat(abs) catch {
+            std.sys.IoError => std.sys.Stat { kind: .Other, len: 0u64, modified: std.time.Timestamp { ns: 0 }, inode: 0u64 }
+        }
+        entries.push(VaultManifestEntry { rel: node.rel.clone(), fingerprint: fp, bytes: st.len })
+    }
+    return VaultManifest { entries }
+}
+
+// ---------------------------------------------------------------------------
+// Copy / rename
+// ---------------------------------------------------------------------------
+
+/// A free vault-relative path for `name` at the root: `name`, else `Name 2.ext`,
+/// `Name 3.ext`, … (the TS oracle's MoveOptions 'rename' conflict rule).
+pub fn vault_unique_rel(root: str, name: str) -> str needs { std.sys.Fs } {
+    let first = std.path.join(root, name)
+    if !(std.sys.Fs.exists(first) catch { std.sys.IoError => false }) { return name.clone() }
+    let dot = std.text.rfind(name, ".") catch { std.NotFound => std.u64.MAX }
+    let stem = if dot == std.u64.MAX || dot == 0u64 { name.clone() } else { name[0..dot].clone() }
+    let ext = if dot == std.u64.MAX { "" } else { name[dot..].clone() }
+    let n = 2u64
+    loop {
+        let candidate = "${stem} ${n}${ext}"
+        let abs = std.path.join(root, candidate)
+        if !(std.sys.Fs.exists(abs) catch { std.sys.IoError => false }) { return candidate }
+        n += 1u64
+    }
+}
+
+/// Deliberate copy into the vault (design §5 Scope: "A deliberate copy into
+/// vault creates a new note and original untouched"): read the source, write a
+/// uniquely-named note under `vault_root`, then verify the ROUND TRIP — the
+/// bytes read back equal the source bytes. Returns the new vault-relative path.
+pub fn vault_copy_in(src: str, vault_root: str) -> Option<str> needs { std.sys.Fs } {
+    let exists_src = std.sys.Fs.exists(src) catch { std.sys.IoError => false }
+    if !exists_src { return .None }
+    let text = std.sys.Fs.read_text(src) catch {
+        std.sys.IoError => ""
+        std.Malformed => ""
+    }
+    let name = std.path.file_name(src) catch { std.NotFound => "note.md" }
+    let rel = vault_unique_rel(vault_root, name)
+    let dst = std.path.join(vault_root, rel)
+    let written = write_file_atomic(dst, text)
+    if written is .None { return .None }
+    // Byte round-trip: the copy must read back identical.
+    let back = std.sys.Fs.read_text(dst) catch {
+        std.sys.IoError => ""
+        std.Malformed => ""
+    }
+    if back != text { return .None }
+    return .Some(rel)
+}
+
+/// Rename a vault file (atomic move; parent dirs are created). Returns the new
+/// vault-relative path, or `.None` when the move failed. Link rewriting is the
+/// caller's job (`links_rewrite_vault`).
+pub fn vault_rename(root: str, old_rel: str, new_rel: str) -> Option<str> needs { std.sys.Fs } {
+    let from = std.path.join(root, old_rel)
+    let to = std.path.join(root, new_rel)
+    let parent = std.path.parent_in(std.path.host_flavor(), to) catch { std.NotFound => "" }
+    if !parent.is_empty() {
+        let _ = std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError => () }
+    }
+    let _ = std.sys.Fs.rename(from, to) catch { std.sys.IoError => () }
+    let moved = std.sys.Fs.exists(to) catch { std.sys.IoError => false }
+    if !moved { return .None }
+    return .Some(new_rel.clone())
+}
+
+/// Content hash of a text (SipHash via `str.hash()`) — a stat-independent
+/// round-trip comparison (the stat `fingerprint` mixes inode/mtime, so two
+/// copies of identical bytes differ there by design).
+pub fn content_hash(text: str) -> u64 {
+    return text.hash()
+}
+
+// ---------------------------------------------------------------------------
+// External edits (design §2 "external edit accepted safely")
+// ---------------------------------------------------------------------------
+
+pub enum ExternalCheck {
+    /// Disk matches the opened fingerprint.
+    Unchanged
+    /// Clean buffer: take the disk text (safe reload).
+    Reload
+    /// Dirty buffer: keep the user's text; surface the conflict.
+    Conflict
+}
+
+/// The external-edit policy: an unchanged fingerprint is a no-op; a changed one
+/// reloads only while the buffer is clean — a dirty buffer keeps its text and
+/// reports the conflict (never clobbered, never silently merged).
+pub fn external_decision(opened_fingerprint: u64, disk_fingerprint: u64, dirty: bool) -> ExternalCheck {
+    if disk_fingerprint == opened_fingerprint { return .Unchanged }
+    if dirty { return .Conflict }
+    return .Reload
+}
