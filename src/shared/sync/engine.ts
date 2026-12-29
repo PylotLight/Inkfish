@@ -515,65 +515,83 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
     report.pulled++
     report.changedLocal.push(p)
   }
+  /**
+   * A failed `get` batch must not orphan its siblings: capture the error, let
+   * in-flight batches finish landing, checkpoint what landed, then fail.
+   * ("Whatever landed stays landed" — including across a killed app; the
+   * next run picks up from the checkpoint.)
+   */
+  const pullErrors: unknown[] = []
+  let pullFailed = false
   await mapLimit(batchPaths(toFetch, remoteMan), GET_CONCURRENCY, async (batch) => {
-    cancelled()
-    const got = await remote.get(batch)
-    await mapLimit(batch, WRITE_CONCURRENCY, async (p) => {
-      const data = got[p]
-      const want = remoteMan[p]?.hash
-      progress.step(p, remoteMan[p]?.size ?? 0)
-      // Missing (deleted since the manifest) or different bytes (changed since, or damaged in
-      // transit): skip it — nothing half-right is ever written; the next run re-plans.
-      if (!data || !want || sha256(data) !== want) {
-        report.skipped = (report.skipped ?? 0) + 1
-        return
-      }
-      await land(p, data)
-    })
+    if (pullFailed) return
+    try {
+      cancelled()
+      const got = await remote.get(batch)
+      await mapLimit(batch, WRITE_CONCURRENCY, async (p) => {
+        const data = got[p]
+        const want = remoteMan[p]?.hash
+        progress.step(p, remoteMan[p]?.size ?? 0)
+        // Missing (deleted since the manifest) or different bytes (changed since, or damaged in
+        // transit): skip it — nothing half-right is ever written; the next run re-plans.
+        if (!data || !want || sha256(data) !== want) {
+          report.skipped = (report.skipped ?? 0) + 1
+          return
+        }
+        await land(p, data)
+      })
+    } catch (e) {
+      pullFailed = true
+      pullErrors.push(e)
+    }
   })
   // Big files: resumable byte ranges, kept in the partial store between runs (app killed,
   // Wi-Fi dropped, Mac asleep → the next run continues from the last chunk).
-  for (const p of bigFiles) {
-    cancelled()
-    const e = remoteMan[p]!
-    const store = fs.partial!
-    let have = await store.size(e.hash).catch(() => 0)
-    if (have > e.size) {
-      await store.drop(e.hash)
-      have = 0
-    }
-    if (have > 0) report.resumed = (report.resumed ?? 0) + 1
-    progress.bytes(p, have)
-    let gone = false
-    while (have < e.size) {
+  // Skipped when a batch failed: the run is failing anyway; the next run re-plans.
+  if (!pullFailed) {
+    for (const p of bigFiles) {
       cancelled()
-      const c = await remote.chunk!(p, have, Math.min(chunkSize, e.size - have))
-      if (!c || c.size !== e.size || c.data.length === 0) {
-        gone = true // changed or deleted on the Mac since the manifest
-        break
+      const e = remoteMan[p]!
+      const store = fs.partial!
+      let have = await store.size(e.hash).catch(() => 0)
+      if (have > e.size) {
+        await store.drop(e.hash)
+        have = 0
       }
-      await store.append(e.hash, c.data)
-      have += c.data.length
-      progress.bytes(p, c.data.length)
-    }
-    progress.step(p, 0)
-    if (gone) {
+      if (have > 0) report.resumed = (report.resumed ?? 0) + 1
+      progress.bytes(p, have)
+      let gone = false
+      while (have < e.size) {
+        cancelled()
+        const c = await remote.chunk!(p, have, Math.min(chunkSize, e.size - have))
+        if (!c || c.size !== e.size || c.data.length === 0) {
+          gone = true // changed or deleted on the Mac since the manifest
+          break
+        }
+        await store.append(e.hash, c.data)
+        have += c.data.length
+        progress.bytes(p, c.data.length)
+      }
+      progress.step(p, 0)
+      if (gone) {
+        await store.drop(e.hash).catch(() => undefined)
+        report.skipped = (report.skipped ?? 0) + 1
+        keepBase.add(p) // the Mac changed it: next run re-plans, don't forget the ancestor
+        continue
+      }
+      const data = await store.read(e.hash)
+      if (sha256(data) !== e.hash) {
+        await store.drop(e.hash) // damaged: start clean next time
+        report.skipped = (report.skipped ?? 0) + 1
+        keepBase.add(p)
+        continue
+      }
+      await land(p, data)
       await store.drop(e.hash).catch(() => undefined)
-      report.skipped = (report.skipped ?? 0) + 1
-      keepBase.add(p) // the Mac changed it: next run re-plans, don't forget the ancestor
-      continue
     }
-    const data = await store.read(e.hash)
-    if (sha256(data) !== e.hash) {
-      await store.drop(e.hash) // damaged: start clean next time
-      report.skipped = (report.skipped ?? 0) + 1
-      keepBase.add(p)
-      continue
-    }
-    await land(p, data)
-    await store.drop(e.hash).catch(() => undefined)
   }
   // Checkpoint: what landed is agreed now, so an interrupted run doesn't redo it.
+  // Runs even when a batch failed — that interrupted run is exactly this case.
   if (written.size) {
     const cp: Base = { ...base }
     for (const p of written) {
@@ -590,6 +608,7 @@ async function runSyncInner(opts: Parameters<typeof runSync>[0], progress: Progr
     }
     await state.saveBase(cp).catch(() => undefined)
   }
+  if (pullErrors.length) throw pullErrors[0]
   cancelled()
 
   const moves: ApplyReq['moves'] = []

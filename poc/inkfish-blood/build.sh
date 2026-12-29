@@ -10,8 +10,8 @@ mkdir -p out
 out="$PWD/out"
 project="$PWD"
 blood="$out/blood/blood"
-version=0.0.23
-digest=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+version=0.0.26
+digest=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
 
 need_blood() {
     if [[ ! -x "$blood" || "$("$blood" -V)" != "blood $version ("* ]]; then
@@ -22,11 +22,23 @@ need_blood() {
 
 # Locked `ui` package root in the user cache (same mechanism as Surffish's
 # lab.sh): native sources include its headers as "mac/ui_abi.h".
+# Blood 0.0.26 reads locked packages from <cache>/v1/pkgs/<hash>/ (no repo
+# .blood/) and prunes idle entries; parallel verify can leave an entry
+# half-materialised, so when the headers are missing the stale entry
+# directory is dropped and `pkg fetch` re-extracts it once.
 # Sets $ui_dir; empty when Blood is missing or packages are unfetched.
 ui_pkg() {
     ui_dir=""
     [[ -x "$blood" ]] || return 0
-    ui_dir="$("$blood" pkg info ui --json 2>/dev/null | sed -n 's/.*"cache_path":"\([^"]*\)".*/\1/p')"
+    local info hash
+    info="$("$blood" pkg info ui --json 2>/dev/null)"
+    ui_dir="$(printf '%s' "$info" | sed -n 's/.*"cache_path":"\([^"]*\)".*/\1/p')"
+    if [[ -z "$ui_dir" || ! -f "$ui_dir/mac/ui_abi.h" || ! -f "$ui_dir/mac/ui_types.h" ]]; then
+        hash="$(printf '%s' "$info" | sed -n 's/.*"hash":"blake3:\([0-9a-f]*\)".*/\1/p')"
+        [[ -n "$hash" ]] && rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs/$hash"
+        "$blood" pkg fetch >/dev/null 2>&1 || true
+        ui_dir="$("$blood" pkg info ui --json 2>/dev/null | sed -n 's/.*"cache_path":"\([^"]*\)".*/\1/p')"
+    fi
 }
 
 # Point BLOOD_CC at the project compiler wrapper so every blood invocation
@@ -106,8 +118,8 @@ case "${1:-}" in
         # I0 audit: toolchain version, lock origin and vendored-kit digests.
         need_blood
         "$blood" -V | grep -q "^blood $version (" || { echo "audit: toolchain mismatch" >&2; exit 1; }
-        grep -q 'commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"' "$project/package.lock" \
-            || { echo "audit: lock predates the v0.0.23 release commit" >&2; exit 1; }
+        grep -q 'commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"' "$project/package.lock" \
+            || { echo "audit: lock predates the v0.0.26 release commit" >&2; exit 1; }
         (cd "$project/vendor/fishkit-ui" && shasum -a 256 -c "$project/tools/vendor-digests.txt")
         echo "audit ok"
         ;;
