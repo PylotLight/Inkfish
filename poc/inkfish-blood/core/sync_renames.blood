@@ -43,6 +43,7 @@ pub struct SyncRenamePair {
     pub score: f64
 }
 
+@derive(std.Eq)
 pub enum SyncTextWhich {
     Gone
     Added

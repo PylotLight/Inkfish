@@ -19,6 +19,9 @@ Planned sets:
   `vectors.blood.txt`; the codec tests embed the generated block.
   **L4b adds** `capture_planner.ts` → `planner_vectors.json` +
   `planner.blood.txt` (plan/diff3/note/paths/renames parity).
+  **L4c needs no capture**: the engine's parity cases are hand-ported from
+  the TS test suites (converge/resilience/renames/e2e) into
+  `core/sync_engine_tests.blood`.
 - `editor/` — Markdown documents for the I0/I1 editor spike: IME/marked
   text, bidirectional text, 1k+ line notes, task boxes, fenced code.
 - `autosave/` — 400 ms debounce, flush-on-quit, conflict/diff3 cases.

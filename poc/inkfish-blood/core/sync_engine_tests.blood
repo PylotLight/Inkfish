@@ -1,0 +1,2502 @@
+/// L4c engine tests — the testkit doubles (port of `src/shared/sync/testkit.ts`:
+/// MemFs + healCase, CiFs, MemState, partials, a direct Remote with fault
+/// injection) plus engine-parity cases from converge/resilience/renames/e2e.
+///
+/// The doubles are services over `Shared<Mutex<Store>>` state, so one test can
+/// run the engine repeatedly, mutate the stores between runs, and assert on
+/// them — exactly what the oracle's test doubles do.
+namespace inkfish_core
+
+// ---------------------------------------------------------------------------
+// Stores
+// ---------------------------------------------------------------------------
+
+/// Case-sensitive in-memory vault (Android / Linux) — `MemFs` + the Phone
+/// subclass (mtimes, tick, trash).
+pub struct SyncMemStore {
+    pub files: std.Map<str, Vec<u8>>
+    /// Heal case-duplicate folders on list (android `mergeCaseDuplicates`).
+    pub heal: bool
+    pub mtimes: std.Map<str, u64>
+    pub tick: u64
+    pub trashed: Vec<str>
+}
+
+/// One stored file in the case-insensitive vault (APFS): the path as stored.
+pub struct SyncCiFile {
+    pub path: str
+    pub data: Vec<u8>
+}
+
+/// Case-insensitive, case-preserving vault (macOS) — `CiFs`. `writes` counts
+/// the writes the engine made (the oracle asserts idle runs write nothing);
+/// `list_mtime` stamps every manifest entry (the "restore with a new mtime"
+/// case overrides `list`).
+pub struct SyncCiStore {
+    pub entries: std.Map<str, SyncCiFile>
+    pub writes: u64
+    pub trashed: Vec<str>
+    pub list_mtime: Option<u64>
+}
+
+/// Per-peer state — `MemState`.
+pub struct SyncStateStore {
+    pub base: std.Map<str, str>
+    pub tombstones: std.Map<str, SyncTombstone>
+    pub texts: std.Map<str, str>
+}
+
+/// Append-only partial store — `memPartials()`.
+pub struct SyncPartialStore {
+    pub chunks: std.Map<str, Vec<u8>>
+}
+
+/// One apply as the Mac saw it (the oracle's apply log).
+pub struct SyncApplyLog {
+    pub moves: Vec<SyncMove>
+    pub writes: Vec<str>
+    pub deletes: Vec<str>
+}
+
+/// The Mac side of the wire, in memory: manifest/get/apply/chunk/put straight
+/// against the CiFs, with the oracle's fault injections — failing chunk/put
+/// calls (app killed mid-transfer), a phone edit racing a get, Mac writes
+/// racing an apply, and a stale-manifest override.
+pub struct SyncRemoteStore {
+    pub apply_log: Vec<SyncApplyLog>
+    pub changed: Vec<Vec<str>>
+    pub chunk_fail_at: Option<u64>
+    pub chunk_calls: u64
+    pub put_fail_at: Option<u64>
+    pub put_calls: u64
+    /// Resumable uploads in flight, keyed by content hash (Mac "restart":
+    /// the store survives — disk-backed partials stand in).
+    pub put_partials: std.Map<str, Vec<u8>>
+    /// (path, text): a phone edit landing mid-get.
+    pub racing_get: Option<(str, str)>
+    /// Mac writes landing before an apply (the expect check must defer them).
+    pub racing_apply: Vec<(str, str)>
+    /// (path, hash): the manifest lies about this path (stale remote).
+    pub manifest_override: Option<(str, str)>
+}
+
+// ---------------------------------------------------------------------------
+// Store helpers
+// ---------------------------------------------------------------------------
+
+priv fn sync_mem_write_in(mut s: SyncMemStore, p: str, d: Vec<u8>) {
+    std.Map.put(mut s.files, p.clone(), d.clone())
+    std.Map.put(mut s.mtimes, p.clone(), s.tick)
+    s.tick += 1u64
+}
+
+priv fn sync_ci_join(segs: [str], n: u64) -> str {
+    let out = std.text.with_capacity(64u64)
+    let i = 0u64
+    while i < n {
+        if i > 0u64 { std.text.push(mut out, "/") }
+        std.text.push(mut out, segs[i])
+        i += 1u64
+    }
+    return out
+}
+
+/// `CiFs.resolve`: fold(path) → the path as stored.
+priv fn sync_ci_resolve(entries: std.Map<str, SyncCiFile>, p: str) -> str {
+    let segs = std.text.split(p, "/")
+    let n = segs.len()
+    let out_segs = Vec.new<str>()
+    let i = 0u64
+    while i + 1u64 < n {
+        let probe = Vec.new<str>()
+        let j = 0u64
+        while j < out_segs.len() { probe.push(out_segs[j].clone()); j += 1u64 }
+        probe.push(segs[i].clone())
+        let prefix = std.text.lower(sync_ci_join(probe.view_of(), probe.len()))
+        let hit: Option<str> = Option.None
+        let found = false
+        let es = std.Map.values(entries)
+        let ei = 0u64
+        while ei < es.len() && !found {
+            let e = es[ei]
+            let es_segs = std.text.split(e.path, "/")
+            if es_segs.len() > i + 1u64 {
+                let es_prefix = std.text.lower(sync_ci_join(es_segs.view_of(), i + 1u64))
+                if es_prefix == prefix {
+                    hit = Option.Some(es_segs[i].clone())
+                    found = true
+                }
+            }
+            ei += 1u64
+        }
+        match move hit {
+            Option.Some(h) => out_segs.push(h),
+            Option.None => out_segs.push(segs[i].clone())
+        }
+        i += 1u64
+    }
+    let last = match std.Map.lookup_str(entries, std.text.lower(p)) {
+        Option.Some(e) => {
+            let es = std.text.split(e.path, "/")
+            es[es.len() - 1u64].clone()
+        }
+        Option.None => segs[n - 1u64].clone()
+    }
+    out_segs.push(last)
+    return sync_ci_join(out_segs.view_of(), out_segs.len())
+}
+
+priv fn sync_ci_manifest_in(entries: std.Map<str, SyncCiFile>, mtime: u64) -> std.Map<str, SyncEntry> {
+    let m = std.Map.new<str, SyncEntry>()
+    let es = std.Map.values(entries)
+    let ei = 0u64
+    while ei < es.len() {
+        let e = es[ei]
+        std.Map.put(mut m, e.path.clone(), SyncEntry { hash: sync_sha256_hex(e.data.view_of()), size: e.data.len(), mtime })
+        ei += 1u64
+    }
+    return m
+}
+
+priv fn sync_ci_read_in(entries: std.Map<str, SyncCiFile>, p: str) -> Option<Vec<u8>> {
+    return match std.Map.lookup_str(entries, std.text.lower(p)) {
+        Option.Some(e) => Option.Some(e.data.clone()),
+        Option.None => Option.None
+    }
+}
+
+priv fn sync_ci_write_in(mut entries: std.Map<str, SyncCiFile>, p: str, d: Vec<u8>) {
+    let resolved = sync_ci_resolve(entries, p.clone())
+    let _ = std.Map.put(mut entries, std.text.lower(p), SyncCiFile { path: resolved, data: d.clone() })
+}
+
+priv fn sync_ci_hash_in(entries: std.Map<str, SyncCiFile>, p: str) -> Option<str> {
+    return match std.Map.lookup_str(entries, std.text.lower(p)) {
+        Option.Some(e) => Option.Some(sync_sha256_hex(e.data.view_of())),
+        Option.None => Option.None
+    }
+}
+
+priv fn sync_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match move a.clone() {
+        Option.None => b is .None,
+        Option.Some(x) => match move b.clone() {
+            Option.None => false,
+            Option.Some(y) => x == y
+        }
+    }
+}
+
+/// `MemFs.heal` — sibling dirs that differ only by case collapse into the
+/// lowercase spelling (identical files dedupe, different ones bump to
+/// `name 2.ext`).
+priv fn sync_mem_heal(mut files: std.Map<str, Vec<u8>>) {
+    let again = true
+    while again {
+        again = false
+        // byParent: parent → fold → names
+        let by_parent = std.Map.new<str, std.Map<str, Vec<str>>>()
+        let keys = std.Map.keys(files)
+        let ki = 0u64
+        while ki < keys.len() {
+            let p = keys[ki].clone()
+            let segs = std.text.split(p, "/")
+            let si = 0u64
+            while si + 1u64 < segs.len() {
+                let fold = std.text.lower(segs[si])
+                let skip = si == 0u64 && (fold == "inbox" || fold == "daily" || fold == "assets")
+                if !skip {
+                    let parent = sync_ci_join(segs.view_of(), si)
+                    let group = match std.Map.lookup_str(by_parent, parent.clone()) {
+                        Option.Some(g) => g,
+                        Option.None => std.Map.new<str, Vec<str>>()
+                    }
+                    let names = match std.Map.lookup_str(group, fold.clone()) {
+                        Option.Some(ns) => ns,
+                        Option.None => Vec.new<str>()
+                    }
+                    if !sync_vec_has(names.view_of(), segs[si].clone()) { names.push(segs[si].clone()) }
+                    std.Map.put(mut group, fold, names)
+                    std.Map.put(mut by_parent, parent, group)
+                }
+                si += 1u64
+            }
+            ki += 1u64
+        }
+        let parents = std.Map.keys(by_parent)
+        let pi = 0u64
+        while pi < parents.len() {
+            let parent = parents[pi].clone()
+            match std.Map.lookup_str(by_parent, parent.clone()) {
+                Option.Some(groups) => {
+                    let folds = std.Map.keys(groups)
+                    let fi = 0u64
+                    while fi < folds.len() {
+                        let fold = folds[fi].clone()
+                        match std.Map.lookup_str(groups, fold.clone()) {
+                            Option.Some(names) => {
+                                if names.len() >= 2u64 {
+                                    let prefix = if parent.len() == 0u64 { "".clone() } else { std.text.concat(parent, "/") }
+                                    let fk = std.Map.keys(files)
+                                    let fki = 0u64
+                                    while fki < fk.len() {
+                                        let p = fk[fki].clone()
+                                        match std.Map.lookup_str(files, p.clone()) {
+                                            Option.Some(d) => {
+                                                let ni = 0u64
+                                                while ni < names.len() {
+                                                    let n = names[ni].clone()
+                                                    let q = std.text.concat(prefix, std.text.concat(n, "/"))
+                                                    if std.text.starts_with(p, q) {
+                                                        let rest_from = prefix.len() + n.len() + 1u64
+                                                        let target = std.text.concat(prefix, std.text.concat(fold, std.text.concat("/", sync_substr(p, rest_from, p.len()))))
+                                                        if target != p {
+                                                            let _ = std.Map.remove(mut files, p.clone())
+                                                            match std.Map.lookup_str(files, target.clone()) {
+                                                                Option.None => std.Map.put(mut files, target.clone(), d.clone()),
+                                                                Option.Some(onto) => {
+                                                                    if sync_sha256_hex(onto.view_of()) != sync_sha256_hex(d.view_of()) {
+                                                                        let dot = std.text.rfind(target, ".") catch { std.NotFound => std.u64.MAX }
+                                                                        let bi = 2u64
+                                                                        let stem = sync_substr(target, 0u64, dot)
+                                                                        let tail = sync_substr(target, dot, target.len())
+                                                                        let t = std.text.concat(stem, std.text.concat(" ", std.text.concat("${bi}", tail)))
+                                                                        while std.Map.contains_str(files, t.clone()) {
+                                                                            bi += 1u64
+                                                                            t = std.text.concat(stem, std.text.concat(" ", std.text.concat("${bi}", tail)))
+                                                                        }
+                                                                        std.Map.put(mut files, t, d.clone())
+                                                                    }
+                                                                }
+                                                            }
+                                                            again = true
+                                                        }
+                                                    }
+                                                    ni += 1u64
+                                                }
+                                            }
+                                            Option.None => ()
+                                        }
+                                        fki += 1u64
+                                    }
+                                }
+                            }
+                            Option.None => ()
+                        }
+                        fi += 1u64
+                    }
+                }
+                Option.None => ()
+            }
+            pi += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service layers
+// ---------------------------------------------------------------------------
+
+pub layer SyncFs.Mem(st: view std.sync.Shared<std.sync.Mutex<SyncMemStore>>): SyncFs {
+    fn list(fresh: bool) -> std.Map<str, SyncEntry> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            if s.heal { sync_mem_heal(mut s.files) }
+            let m = std.Map.new<str, SyncEntry>()
+            let keys = std.Map.keys(s.files)
+            let i = 0u64
+            while i < keys.len() {
+                let p = keys[i].clone()
+                match std.Map.lookup_str(s.files, p.clone()) {
+                    Option.Some(d) => {
+                        let mt = match std.Map.lookup_str(s.mtimes, p.clone()) { Option.Some(t) => t, Option.None => 0u64 }
+                        std.Map.put(mut m, p, SyncEntry { hash: sync_sha256_hex(d.view_of()), size: d.len(), mtime: mt })
+                    }
+                    Option.None => ()
+                }
+                i += 1u64
+            }
+            return m
+        })
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            match std.Map.lookup_str(s.files, path) {
+                Option.Some(d) => d,
+                Option.None => fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: path.clone() }
+            }
+        })
+    }
+    fn write(path: str, data: Vec<u8>, hash: str) fails { std.sys.IoError } {
+        let _ = std.sync.Shared.with_mutex(st, { s =>
+            sync_mem_write_in(mut s, path, data)
+            0u64
+        })
+        return ()
+    }
+    fn remove(path: str) -> bool fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            let had = std.Map.contains_str(s.files, path)
+            let _ = std.Map.remove(mut s.files, path.clone())
+            if had { s.trashed.push(path.clone()) }
+            return true
+        })
+    }
+    fn r#move(from: str, to: str) -> bool fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            match std.Map.lookup_str(s.files, from.clone()) {
+                Option.Some(d) => {
+                    let _ = std.Map.remove(mut s.files, from)
+                    std.Map.put(mut s.files, to.clone(), d)
+                    std.Map.put(mut s.mtimes, to.clone(), s.tick)
+                    s.tick += 1u64
+                    return true
+                }
+                Option.None => true // absent: the oracle's silent no-op
+            }
+        })
+    }
+    fn stat(path: str) -> Option<SyncStat> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            match std.Map.lookup_str(s.files, path) {
+                Option.Some(d) => {
+                    let mt = match std.Map.lookup_str(s.mtimes, path) { Option.Some(t) => t, Option.None => 0u64 }
+                    Option.Some(SyncStat { size: d.len(), mtime: mt })
+                }
+                Option.None => Option.None
+            }
+        })
+    }
+}
+
+pub layer SyncFs.Ci(st: view std.sync.Shared<std.sync.Mutex<SyncCiStore>>): SyncFs {
+    fn list(fresh: bool) -> std.Map<str, SyncEntry> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            let mt = match s.list_mtime { Option.Some(v) => v, Option.None => 0u64 }
+            return sync_ci_manifest_in(s.entries, mt)
+        })
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            match sync_ci_read_in(s.entries, path) {
+                Option.Some(d) => d,
+                Option.None => fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: path.clone() }
+            }
+        })
+    }
+    fn write(path: str, data: Vec<u8>, hash: str) fails { std.sys.IoError } {
+        let _ = std.sync.Shared.with_mutex(st, { s =>
+            s.writes += 1u64
+            sync_ci_write_in(mut s.entries, path, data)
+            0u64
+        })
+        return ()
+    }
+    fn remove(path: str) -> bool fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            match std.Map.lookup_str(s.entries, std.text.lower(path.clone())) {
+                Option.Some(e) => s.trashed.push(e.path.clone()),
+                Option.None => ()
+            }
+            let _ = std.Map.remove(mut s.entries, std.text.lower(path))
+            return true
+        })
+    }
+    fn r#move(from: str, to: str) -> bool fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            match std.Map.lookup_str(s.entries, std.text.lower(from.clone())) {
+                Option.Some(e) => {
+                    let d = e.data.clone()
+                    let _ = std.Map.remove(mut s.entries, std.text.lower(from))
+                    // resolve(b) with the last segment taken from b
+                    let b_segs = std.text.split(to, "/")
+                    let resolved = sync_ci_resolve(s.entries, to.clone())
+                    let r_segs = std.text.split(resolved, "/")
+                    r_segs[r_segs.len() - 1u64] = b_segs[b_segs.len() - 1u64].clone()
+                    let joined = sync_ci_join(r_segs.view_of(), r_segs.len())
+                    std.Map.put(mut s.entries, std.text.lower(to), SyncCiFile { path: joined, data: d })
+                    return true
+                }
+                Option.None => true
+            }
+        })
+    }
+    fn stat(path: str) -> Option<SyncStat> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            match sync_ci_read_in(s.entries, path) {
+                Option.Some(d) => Option.Some(SyncStat { size: d.len(), mtime: 0u64 }),
+                Option.None => Option.None
+            }
+        })
+    }
+}
+
+pub layer SyncState.Mem(st: view std.sync.Shared<std.sync.Mutex<SyncStateStore>>): SyncState {
+    fn load_base() -> std.Map<str, str> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            let out = std.Map.new<str, str>()
+            let keys = std.Map.keys(s.base)
+            let i = 0u64
+            while i < keys.len() {
+                let k = keys[i].clone()
+                match std.Map.lookup_str(s.base, k.clone()) {
+                    Option.Some(v) => std.Map.put(mut out, k, v.clone()),
+                    Option.None => ()
+                }
+                i += 1u64
+            }
+            return out
+        })
+    }
+    fn save_base(base: std.Map<str, str>) fails { std.sys.IoError } {
+        let _ = std.sync.Shared.with_mutex(st, { s =>
+            std.Map.clear(mut s.base)
+            let keys = std.Map.keys(base)
+            let i = 0u64
+            while i < keys.len() {
+                let k = keys[i].clone()
+                match std.Map.lookup_str(base, k.clone()) {
+                    Option.Some(v) => std.Map.put(mut s.base, k, v.clone()),
+                    Option.None => ()
+                }
+                i += 1u64
+            }
+            0u64
+        })
+        return ()
+    }
+    fn load_tombstones() -> std.Map<str, SyncTombstone> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            let out = std.Map.new<str, SyncTombstone>()
+            let keys = std.Map.keys(s.tombstones)
+            let i = 0u64
+            while i < keys.len() {
+                let k = keys[i].clone()
+                match std.Map.lookup_str(s.tombstones, k.clone()) {
+                    Option.Some(v) => std.Map.put(mut out, k, v.clone()),
+                    Option.None => ()
+                }
+                i += 1u64
+            }
+            return out
+        })
+    }
+    fn save_tombstones(t: std.Map<str, SyncTombstone>) fails { std.sys.IoError } {
+        let _ = std.sync.Shared.with_mutex(st, { s =>
+            std.Map.clear(mut s.tombstones)
+            let keys = std.Map.keys(t)
+            let i = 0u64
+            while i < keys.len() {
+                let k = keys[i].clone()
+                match std.Map.lookup_str(t, k.clone()) {
+                    Option.Some(v) => std.Map.put(mut s.tombstones, k, v.clone()),
+                    Option.None => ()
+                }
+                i += 1u64
+            }
+            0u64
+        })
+        return ()
+    }
+    fn get_text(hash: str) -> Option<str> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            return match std.Map.lookup_str(s.texts, hash) {
+                Option.Some(v) => Option.Some(v),
+                Option.None => Option.None
+            }
+        })
+    }
+    fn has_text(hash: str) -> bool fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s => std.Map.contains_str(s.texts, hash) })
+    }
+    fn put_text(hash: str, text: str) fails { std.sys.IoError } {
+        let _ = std.sync.Shared.with_mutex(st, { s =>
+            std.Map.put(mut s.texts, hash.clone(), text.clone())
+            0u64
+        })
+        return ()
+    }
+    fn prune_texts(keep: [str]) fails { std.sys.IoError } {
+        let _ = std.sync.Shared.with_mutex(st, { s =>
+            let keys = std.Map.keys(s.texts)
+            let i = 0u64
+            while i < keys.len() {
+                let k = keys[i].clone()
+                if !sync_vec_has(keep, k) { let _ = std.Map.remove(mut s.texts, k) }
+                i += 1u64
+            }
+            0u64
+        })
+        return ()
+    }
+}
+
+pub layer SyncPartial.Mem(st: view std.sync.Shared<std.sync.Mutex<SyncPartialStore>>): SyncPartial {
+    fn size(key: str) -> u64 fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            return match std.Map.lookup_str(s.chunks, key) {
+                Option.Some(v) => v.len(),
+                Option.None => 0u64
+            }
+        })
+    }
+    fn append(key: str, data: Vec<u8>) fails { std.sys.IoError } {
+        let _ = std.sync.Shared.with_mutex(st, { s =>
+            let all = match std.Map.lookup_str(s.chunks, key.clone()) {
+                Option.Some(v) => v,
+                Option.None => Vec.new<u8>()
+            }
+            let out = all
+            let i = 0u64
+            while i < data.len() { out.push(data[i].clone()); i += 1u64 }
+            let _ = std.Map.put(mut s.chunks, key.clone(), out.clone())
+            0u64
+        })
+        return ()
+    }
+    fn read(key: str) -> Vec<u8> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            return match std.Map.lookup_str(s.chunks, key) {
+                Option.Some(v) => v,
+                Option.None => Vec.new<u8>()
+            }
+        })
+    }
+    fn drop(key: str) fails { std.sys.IoError } {
+        let _ = std.sync.Shared.with_mutex(st, { s =>
+            let _ = std.Map.remove(mut s.chunks, key)
+            0u64
+        })
+        return ()
+    }
+}
+
+pub layer SyncRemote.Direct(st: view std.sync.Shared<std.sync.Mutex<SyncRemoteStore>>, mac: view std.sync.Shared<std.sync.Mutex<SyncCiStore>>, phone: view std.sync.Shared<std.sync.Mutex<SyncMemStore>>): SyncRemote {
+    fn manifest() -> std.Map<str, SyncEntry> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            let m = std.sync.Shared.with_mutex(mac, { m =>
+                let mt = match m.list_mtime { Option.Some(v) => v, Option.None => 0u64 }
+                sync_ci_manifest_in(m.entries, mt)
+            })
+            match s.manifest_override {
+                Option.Some(ov) => {
+                    let p = ov.0.clone()
+                    let h = ov.1.clone()
+                    match std.Map.lookup_str(m, p.clone()) {
+                        Option.Some(e) => std.Map.put(mut m, p, SyncEntry { hash: h, size: e.size, mtime: e.mtime }),
+                        Option.None => ()
+                    }
+                }
+                Option.None => ()
+            }
+            return m
+        })
+    }
+    fn get(paths: [str]) -> std.Map<str, Vec<u8>> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            // The user edits the phone while a get is in flight.
+            match s.racing_get {
+                Option.Some(race) => {
+                    let path = race.0.clone()
+                    let text = race.1.clone()
+                    s.racing_get = Option.None
+                    let _ = std.sync.Shared.with_mutex(phone, { ps =>
+                        sync_mem_write_in(mut ps, path, std.bytes.of_str(text))
+                        0u64
+                    })
+                }
+                Option.None => ()
+            }
+            let out = std.Map.new<str, Vec<u8>>()
+            let i = 0u64
+            while i < paths.len() {
+                let p = paths[i].clone()
+                let d = std.sync.Shared.with_mutex(mac, { mac => sync_ci_read_in(mac.entries, p.clone()) })
+                match d {
+                    Option.Some(d) => std.Map.put(mut out, p, d),
+                    Option.None => ()
+                }
+                i += 1u64
+            }
+            return out
+        })
+    }
+    fn apply(moves: [SyncMove], writes: [SyncApplyWrite], deletes: [str], delete_expect: std.Map<str, str>) -> std.Map<str, SyncEntry> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            // Log what this apply carried.
+            let log_moves = Vec.new<SyncMove>()
+            let mi = 0u64
+            while mi < moves.len() { log_moves.push(moves[mi].clone()); mi += 1u64 }
+            let log_writes = Vec.new<str>()
+            let wi0 = 0u64
+            while wi0 < writes.len() { log_writes.push(writes[wi0].path.clone()); wi0 += 1u64 }
+            let log_deletes = Vec.new<str>()
+            let di0 = 0u64
+            while di0 < deletes.len() { log_deletes.push(deletes[di0].clone()); di0 += 1u64 }
+            s.apply_log.push(SyncApplyLog { moves: log_moves, writes: log_writes, deletes: log_deletes })
+            // Mac edits landing before the apply (the expect check must defer them).
+            let racing = s.racing_apply.clone()
+            s.racing_apply = Vec.new<(str, str)>()
+            let rwi = 0u64
+            while rwi < racing.len() {
+                let r = racing[rwi]
+                let _ = std.sync.Shared.with_mutex(mac, { mac =>
+                    mac.writes += 1u64
+                    sync_ci_write_in(mut mac.entries, r.0.clone(), std.bytes.of_str(r.1.clone()))
+                    0u64
+                })
+                rwi += 1u64
+            }
+            let changed = Vec.new<str>()
+            // Moves first (the Mac applies them before writes).
+            let mi2 = 0u64
+            while mi2 < moves.len() {
+                let m = moves[mi2]
+                let ok = std.sync.Shared.with_mutex(mac, { mac => sync_ci_move_in(mut mac.entries, m.from.clone(), m.to.clone()) })
+                if !ok { fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: m.from.clone() } }
+                changed.push(m.from.clone())
+                changed.push(m.to.clone())
+                mi2 += 1u64
+            }
+            // Writes: hash-verified, expect-checked.
+            let wi = 0u64
+            while wi < writes.len() {
+                let w = writes[wi]
+                if sync_sha256_hex(w.data.view_of()) != w.hash {
+                    fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: w.path.clone() }
+                }
+                let cur = std.sync.Shared.with_mutex(mac, { mac => sync_ci_hash_in(mac.entries, w.path.clone()) })
+                let do_write = sync_opt_str_eq(cur, w.expect) || sync_opt_str_eq(cur, Option.Some(w.hash.clone()))
+                if do_write {
+                    let data = w.data.clone()
+                    let _ = std.sync.Shared.with_mutex(mac, { mac =>
+                        mac.writes += 1u64
+                        sync_ci_write_in(mut mac.entries, w.path.clone(), data)
+                        0u64
+                    })
+                    changed.push(w.path.clone())
+                }
+                wi += 1u64
+            }
+            // Deletes: expect-checked.
+            let di = 0u64
+            while di < deletes.len() {
+                let d = deletes[di].clone()
+                match std.Map.lookup_str(delete_expect, d.clone()) {
+                    Option.None => {
+                        let _ = std.sync.Shared.with_mutex(mac, { mac =>
+                            let _ = sync_ci_remove_in(mut mac.entries, d.clone())
+                            0u64
+                        })
+                        changed.push(d)
+                    }
+                    Option.Some(want) => {
+                        let cur = std.sync.Shared.with_mutex(mac, { mac => sync_ci_hash_in(mac.entries, d.clone()) })
+                        match cur {
+                            Option.None => () // already gone
+                            Option.Some(c) => {
+                                if c == want {
+                                    let _ = std.sync.Shared.with_mutex(mac, { mac =>
+                                        let _ = sync_ci_remove_in(mut mac.entries, d.clone())
+                                        0u64
+                                    })
+                                    changed.push(d)
+                                }
+                            }
+                        }
+                    }
+                }
+                di += 1u64
+            }
+            s.changed.push(changed)
+            return std.sync.Shared.with_mutex(mac, { mac => sync_ci_manifest_in(mac.entries, 0u64) })
+        })
+    }
+    fn chunk(path: str, offset: u64, length: u64) -> Option<SyncChunkResult> fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            s.chunk_calls += 1u64
+            match s.chunk_fail_at {
+                Option.Some(f) => {
+                    if s.chunk_calls == f { fail std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: path.clone() } }
+                }
+                Option.None => ()
+            }
+            let full = std.sync.Shared.with_mutex(mac, { mac => sync_ci_read_in(mac.entries, path.clone()) })
+            return match full {
+                Option.None => Option.None // gone
+                Option.Some(full) => {
+                    if offset >= full.len() {
+                        Option.Some(SyncChunkResult { data: Vec.new<u8>(), size: full.len() })
+                    } else {
+                        let end = if full.len() < offset + length { full.len() } else { offset + length }
+                        Option.Some(SyncChunkResult { data: full[offset..end].to_vec(), size: full.len() })
+                    }
+                }
+            }
+        })
+    }
+    fn put(req: SyncPutReq) -> SyncPutResult fails { std.sys.IoError } {
+        return std.sync.Shared.with_mutex(st, { s =>
+            s.put_calls += 1u64
+            match s.put_fail_at {
+                Option.Some(f) => {
+                    if s.put_calls == f { fail std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: req.path.clone() } }
+                }
+                Option.None => ()
+            }
+            let pk = std.text.concat("p:", req.hash)
+            if req.offset == -1i64 {
+                let have = match std.Map.lookup_str(s.put_partials, pk.clone()) { Option.Some(v) => v.len(), Option.None => 0u64 }
+                if have == 0u64 {
+                    let cur = std.sync.Shared.with_mutex(mac, { mac => sync_ci_hash_in(mac.entries, req.path.clone()) })
+                    if sync_opt_str_eq(cur, Option.Some(req.hash.clone())) {
+                        return SyncPutResult { have: req.size, done: true, deferred: false }
+                    }
+                }
+                return SyncPutResult { have, done: false, deferred: false }
+            }
+            let part = match req.data { Option.Some(d) => d, Option.None => Vec.new<u8>() }
+            let all = match std.Map.lookup_str(s.put_partials, pk.clone()) { Option.Some(v) => v, Option.None => Vec.new<u8>() }
+            let acc = all
+            let i = 0u64
+            while i < part.len() { acc.push(part[i]); i += 1u64 }
+            std.Map.put(mut s.put_partials, pk, acc.clone())
+            let have = acc.len()
+            if have < req.size { return SyncPutResult { have, done: false, deferred: false } }
+            if sync_sha256_hex(acc.view_of()) != req.hash {
+                fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: req.path.clone() }
+            }
+            let cur = std.sync.Shared.with_mutex(mac, { mac => sync_ci_hash_in(mac.entries, req.path.clone()) })
+            let deferred = !sync_opt_str_eq(cur, req.expect) && !sync_opt_str_eq(cur, Option.Some(req.hash.clone()))
+            if deferred { return SyncPutResult { have, done: true, deferred: true } }
+            let data = acc
+            let _ = std.sync.Shared.with_mutex(mac, { mac =>
+                mac.writes += 1u64
+                sync_ci_write_in(mut mac.entries, req.path.clone(), data)
+                0u64
+            })
+            return SyncPutResult { have, done: true, deferred: false }
+        })
+    }
+}
+
+priv fn sync_ci_move_in(mut entries: std.Map<str, SyncCiFile>, from: str, to: str) -> bool {
+    match std.Map.lookup_str(entries, std.text.lower(from.clone())) {
+        Option.Some(e) => {
+            let d = e.data.clone()
+            let _ = std.Map.remove(mut entries, std.text.lower(from))
+            let b_segs = std.text.split(to, "/")
+            let resolved = sync_ci_resolve(entries, to.clone())
+            let r_segs = std.text.split(resolved, "/")
+            r_segs[r_segs.len() - 1u64] = b_segs[b_segs.len() - 1u64].clone()
+            let joined = sync_ci_join(r_segs.view_of(), r_segs.len())
+            std.Map.put(mut entries, std.text.lower(to), SyncCiFile { path: joined, data: d })
+            return true
+        }
+        Option.None => true
+    }
+}
+
+priv fn sync_ci_remove_in(mut entries: std.Map<str, SyncCiFile>, p: str) -> bool {
+    let had = std.Map.contains_str(entries, std.text.lower(p.clone()))
+    let _ = std.Map.remove(mut entries, std.text.lower(p))
+    return had
+}
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+/// Small chunks so the resume tests stay fast (the logic is size-independent).
+pub const SYNC_TEST_CHUNK: u64 = 64u64 * 1024u64
+
+priv fn sync_test_opts(remote_chunks: bool) -> SyncRunOpts {
+    SyncRunOpts {
+        remote_name: "Mac",
+        now_ns: 0i64,
+        repair: false,
+        remote_chunks,
+        fs_partial: true,
+        fs_stat: true,
+        tombstone_ns: Option.None,
+        chunk_min: Option.Some(3u64 * SYNC_TEST_CHUNK),
+        chunk_size: Option.Some(SYNC_TEST_CHUNK)
+    }
+}
+
+priv fn sync_mem_store(init: [(str, str)]) -> SyncMemStore {
+    let files = std.Map.new<str, Vec<u8>>()
+    let i = 0u64
+    while i < init.len() {
+        std.Map.put(mut files, init[i].0.clone(), std.bytes.of_str(init[i].1))
+        i += 1u64
+    }
+    SyncMemStore { files, heal: false, mtimes: std.Map.new<str, u64>(), tick: 1u64, trashed: Vec.new<str>() }
+}
+
+priv fn sync_ci_store(init: [(str, str)]) -> SyncCiStore {
+    let entries = std.Map.new<str, SyncCiFile>()
+    let i = 0u64
+    while i < init.len() {
+        let p = init[i].0.clone()
+        std.Map.put(mut entries, std.text.lower(p.clone()), SyncCiFile { path: p, data: std.bytes.of_str(init[i].1) })
+        i += 1u64
+    }
+    SyncCiStore { entries, writes: 0u64, trashed: Vec.new<str>(), list_mtime: Option.None }
+}
+
+priv fn sync_state_store() -> SyncStateStore {
+    SyncStateStore { base: std.Map.new<str, str>(), tombstones: std.Map.new<str, SyncTombstone>(), texts: std.Map.new<str, str>() }
+}
+
+priv fn sync_remote_store() -> SyncRemoteStore {
+    SyncRemoteStore {
+        apply_log: Vec.new<SyncApplyLog>(),
+        changed: Vec.new<Vec<str>>(),
+        chunk_fail_at: Option.None,
+        chunk_calls: 0u64,
+        put_fail_at: Option.None,
+        put_calls: 0u64,
+        put_partials: std.Map.new<str, Vec<u8>>(),
+        racing_get: Option.None,
+        racing_apply: Vec.new<(str, str)>(),
+        manifest_override: Option.None
+    }
+}
+
+/// The oracle's `work(report)`: everything the sync did.
+priv fn sync_work(r: SyncReport) -> u64 {
+    return r.pulled + r.pushed + r.merged + r.deleted + r.moved + r.conflicts.len()
+}
+
+priv fn sync_writes_of(n: u64) -> Vec<SyncWriteData> {
+    let v = Vec.new<SyncWriteData>()
+    let i = 0u64
+    while i < n {
+        v.push(SyncWriteData { path: std.text.concat("w", std.text.concat("${i}", ".bin")), data: sync_blob(1024u64 * 1024u64, i + 1u64) })
+        i += 1u64
+    }
+    return v
+}
+
+/// LCG filler bytes (resilience.test.ts `blob`).
+priv fn sync_blob(n: u64, seed: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let x = if seed > 0u64 { seed } else { 1u64 }
+    let i = 0u64
+    while i < n {
+        x = (x * 1664525u64 + 1013904223u64) % 4294967296u64
+        out.push(((x >> 24u64) & 0xffu64).to_u8())
+        i += 1u64
+    }
+    return out
+}
+
+priv fn sync_mem_hashes(phone: view std.sync.Shared<std.sync.Mutex<SyncMemStore>>) -> std.Map<str, str> {
+    return std.sync.Shared.with_mutex(phone, { s =>
+        let m = std.Map.new<str, str>()
+        let keys = std.Map.keys(s.files)
+        let i = 0u64
+        while i < keys.len() {
+            let p = keys[i].clone()
+            match std.Map.lookup_str(s.files, p.clone()) {
+                Option.Some(d) => std.Map.put(mut m, p, sync_sha256_hex(d.view_of())),
+                Option.None => ()
+            }
+            i += 1u64
+        }
+        return m
+    })
+}
+
+priv fn sync_ci_hashes(mac: view std.sync.Shared<std.sync.Mutex<SyncCiStore>>) -> std.Map<str, str> {
+    return std.sync.Shared.with_mutex(mac, { s =>
+        let m = std.Map.new<str, str>()
+        let es = std.Map.values(s.entries)
+        let i = 0u64
+        while i < es.len() {
+            let e = es[i]
+            std.Map.put(mut m, e.path.clone(), sync_sha256_hex(e.data.view_of()))
+            i += 1u64
+        }
+        return m
+    })
+}
+
+priv fn sync_hashes_eq(a: std.Map<str, str>, b: std.Map<str, str>) -> bool {
+    let ak = std.Map.keys(a)
+    let bk = std.Map.keys(b)
+    if ak.len() != bk.len() { return false }
+    let i = 0u64
+    while i < ak.len() {
+        let k = ak[i].clone()
+        if !std.Map.contains_str(b, k) { return false }
+        let av = match std.Map.lookup_str(a, k.clone()) { Option.Some(v) => v, Option.None => "" }
+        let bv = match std.Map.lookup_str(b, k) { Option.Some(v) => v, Option.None => "" }
+        if av != bv { return false }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn sync_converged(phone: view std.sync.Shared<std.sync.Mutex<SyncMemStore>>, mac: view std.sync.Shared<std.sync.Mutex<SyncCiStore>>) -> bool {
+    let ph = sync_mem_hashes(phone)
+    let mh = sync_ci_hashes(mac)
+    return sync_hashes_eq(ph, mh)
+}
+
+priv fn sync_mem_text_in(s: SyncMemStore, p: str) -> Option<str> {
+    return match std.Map.lookup_str(s.files, p) {
+        Option.Some(d) => Option.Some(std.text.from_utf8_lossy(d.view_of())),
+        Option.None => Option.None
+    }
+}
+
+priv fn sync_mem_text(phone: view std.sync.Shared<std.sync.Mutex<SyncMemStore>>, p: str) -> Option<str> {
+    return std.sync.Shared.with_mutex(phone, { s => sync_mem_text_in(s, p) })
+}
+
+priv fn sync_ci_text(mac: view std.sync.Shared<std.sync.Mutex<SyncCiStore>>, p: str) -> Option<str> {
+    return std.sync.Shared.with_mutex(mac, { s =>
+        return match sync_ci_read_in(s.entries, p) {
+            Option.Some(d) => Option.Some(std.text.from_utf8_lossy(d.view_of())),
+            Option.None => Option.None
+        }
+    })
+}
+
+priv fn sync_ci_paths_in(s: SyncCiStore) -> Vec<str> {
+    let es = std.Map.values(s.entries)
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < es.len() { out.push(es[i].path.clone()); i += 1u64 }
+    std.Vec.sort(mut out)
+    return out
+}
+
+priv fn sync_ci_paths(mac: view std.sync.Shared<std.sync.Mutex<SyncCiStore>>) -> Vec<str> {
+    return std.sync.Shared.with_mutex(mac, { s => sync_ci_paths_in(s) })
+}
+
+priv fn sync_mem_paths_in(s: SyncMemStore) -> Vec<str> {
+    let keys = std.Map.keys(s.files)
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < keys.len() { out.push(keys[i].clone()); i += 1u64 }
+    std.Vec.sort(mut out)
+    return out
+}
+
+priv fn sync_mem_paths(phone: view std.sync.Shared<std.sync.Mutex<SyncMemStore>>) -> Vec<str> {
+    return std.sync.Shared.with_mutex(phone, { s => sync_mem_paths_in(s) })
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+test "sync l4c: transfer order puts notes first, then smallest, then alphabetical" {
+    let sizes = std.Map.new<str, SyncEntry>()
+    std.Map.put(mut sizes, "z.png", SyncEntry { hash: "h", size: 10u64, mtime: 0u64 })
+    std.Map.put(mut sizes, "a.png", SyncEntry { hash: "h", size: 5u64, mtime: 0u64 })
+    std.Map.put(mut sizes, "big.md", SyncEntry { hash: "h", size: 100u64, mtime: 0u64 })
+    std.Map.put(mut sizes, "small.md", SyncEntry { hash: "h", size: 1u64, mtime: 0u64 })
+    let paths = ["z.png", "a.png", "big.md", "small.md"]
+    let out = sync_transfer_order(paths, sizes)
+    let joined = std.text.with_capacity(64u64)
+    let oi = 0u64
+    while oi < out.len() {
+        if oi > 0u64 { std.text.push(mut joined, ";") }
+        std.text.push(mut joined, out[oi].clone())
+        oi += 1u64
+    }
+    assert joined == "small.md;big.md;a.png;z.png"
+}
+
+test "sync l4c: batch path starts respect the byte and file caps" {
+    let sizes = std.Map.new<str, SyncEntry>()
+    let i = 0u64
+    while i < 5u64 {
+        // 1 MiB each: five fit in a 4 MiB batch, six force a split.
+        std.Map.put(mut sizes, std.text.concat("n", std.text.concat("${i}", ".bin")), SyncEntry { hash: "h", size: 1024u64 * 1024u64, mtime: 0u64 })
+        i += 1u64
+    }
+    let paths = ["n0.bin", "n1.bin", "n2.bin", "n3.bin", "n4.bin"]
+    let starts = sync_batch_path_starts(paths, sizes)
+    // 4 MiB cap: n0..n3 = 4 MiB exactly; n4 starts a new batch.
+    assert starts.len() == 1u64
+    assert starts[0] == 4u64
+    // The 200-file cap: 400 small files split every 200.
+    let many = Vec.new<str>()
+    let j = 0u64
+    while j < 400u64 { many.push(std.text.concat("f", std.text.concat("${j}", ".md"))); j += 1u64 }
+    let starts2 = sync_batch_path_starts(many.view_of(), sizes)
+    assert starts2.len() == 1u64
+    assert starts2[0] == SYNC_BATCH_FILES
+    // An oversized single file never splits inside itself.
+    std.Map.put(mut sizes, "huge.bin", SyncEntry { hash: "h", size: 9u64 * 1024u64 * 1024u64, mtime: 0u64 })
+    let starts3 = sync_batch_path_starts(["huge.bin", "tiny.bin"], sizes)
+    assert starts3.len() == 1u64
+    assert starts3[0] == 1u64
+}
+
+test "sync l4c: batch write starts mirror the path batching" {
+    let three = sync_writes_of(3u64)
+    assert sync_batch_write_starts(three.view_of()).len() == 0u64
+    let five = sync_writes_of(5u64)
+    let starts = sync_batch_write_starts(five.view_of())
+    assert starts.len() == 1u64 && starts[0] == 4u64
+    let none = Vec.new<SyncWriteData>()
+    assert sync_batch_write_starts(none.view_of()).len() == 0u64
+}
+
+test "sync l4c: big deletion guard thresholds" {
+    let base = std.Map.new<str, str>()
+    let i = 0u64
+    while i < 50u64 { std.Map.put(mut base, std.text.concat("n", std.text.concat("${i}", ".md")), "h"); i += 1u64 }
+    // 9 local deletions: below GUARD_MIN.
+    let ops9 = Vec.new<SyncOp>()
+    let j = 0u64
+    while j < 9u64 { ops9.push(SyncOp.DeleteLocal { path: std.text.concat("n", std.text.concat("${j}", ".md")) }); j += 1u64 }
+    assert sync_big_deletion(ops9.view_of(), base) is .None
+    // 10: at GUARD_MIN and 10*5 >= 50 — held.
+    ops9.push(SyncOp.DeleteLocal { path: "n9.md" })
+    let big = sync_big_deletion(ops9.view_of(), base)
+    match big {
+        Option.Some(d) => { assert d.local.len() == 10u64; assert d.total == 50u64 }
+        Option.None => assert false
+    }
+    // 10 remote deletions against a 1000-file base: below the 20% share.
+    let base2 = std.Map.new<str, str>()
+    let k = 0u64
+    while k < 1000u64 { std.Map.put(mut base2, std.text.concat("m", std.text.concat("${k}", ".md")), "h"); k += 1u64 }
+    let ops_r = Vec.new<SyncOp>()
+    let l = 0u64
+    while l < 10u64 { ops_r.push(SyncOp.DeleteRemote { path: std.text.concat("m", std.text.concat("${l}", ".md")) }); l += 1u64 }
+    assert sync_big_deletion(ops_r.view_of(), base2) is .None
+}
+
+priv fn sync_mem_store_d(init: [(str, Vec<u8>)]) -> SyncMemStore {
+    let files = std.Map.new<str, Vec<u8>>()
+    let i = 0u64
+    while i < init.len() {
+        std.Map.put(mut files, init[i].0.clone(), init[i].1.clone())
+        i += 1u64
+    }
+    SyncMemStore { files, heal: false, mtimes: std.Map.new<str, u64>(), tick: 1u64, trashed: Vec.new<str>() }
+}
+
+priv fn sync_ci_store_d(init: [(str, Vec<u8>)]) -> SyncCiStore {
+    let entries = std.Map.new<str, SyncCiFile>()
+    let i = 0u64
+    while i < init.len() {
+        let p = init[i].0.clone()
+        std.Map.put(mut entries, std.text.lower(p.clone()), SyncCiFile { path: p, data: init[i].1.clone() })
+        i += 1u64
+    }
+    SyncCiStore { entries, writes: 0u64, trashed: Vec.new<str>(), list_mtime: Option.None }
+}
+
+/// The whole harness: both vaults, the state, the partial store and the wired
+/// remote. The caller defers the five handles and provides the layers.
+priv fn sync_setup(mac_init: [(str, Vec<u8>)], phone_init: [(str, Vec<u8>)]) -> (
+    std.sync.Shared<std.sync.Mutex<SyncMemStore>>,
+    std.sync.Shared<std.sync.Mutex<SyncCiStore>>,
+    std.sync.Shared<std.sync.Mutex<SyncStateStore>>,
+    std.sync.Shared<std.sync.Mutex<SyncPartialStore>>,
+    std.sync.Shared<std.sync.Mutex<SyncRemoteStore>>)
+{
+    let mac = std.sync.Shared.new_mutex(sync_ci_store_d(mac_init))
+    let phone = std.sync.Shared.new_mutex(sync_mem_store_d(phone_init))
+    let state = std.sync.Shared.new_mutex(sync_state_store())
+    let partial = std.sync.Shared.new_mutex(SyncPartialStore { chunks: std.Map.new<str, Vec<u8>>() })
+    let remote = std.sync.Shared.new_mutex(sync_remote_store())
+    return (phone, mac, state, partial, remote)
+}
+
+/// sync_run with the boring defaults: confirm applies, no progress sink, never
+/// cancelled.
+priv fn sync_run_plain(opts: SyncRunOpts) -> SyncReport
+needs { SyncFs, SyncRemote, SyncState, SyncPartial, std.sys.Clock } fails { SyncRunError, std.sys.IoError }
+{
+    return sync_run(opts, { d => SyncGuardChoice.Apply }, { p => () }, { => false })?
+}
+
+priv fn sync_run_choice(opts: SyncRunOpts, choice: SyncGuardChoice) -> SyncReport
+needs { SyncFs, SyncRemote, SyncState, SyncPartial, std.sys.Clock } fails { SyncRunError, std.sys.IoError }
+{
+    return sync_run(opts, { d => choice }, { p => () }, { => false })?
+}
+
+priv fn sync_set_heal(phone: std.sync.Shared<std.sync.Mutex<SyncMemStore>>) {
+    let _ = std.sync.Shared.with_mutex(phone, { s =>
+        s.heal = true
+        0u64
+    })
+}
+
+priv fn sync_paths_with_prefix(paths: [str], prefix: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < paths.len() {
+        if std.text.starts_with(paths[i], prefix) { n += 1u64 }
+        i += 1u64
+    }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// Convergence (converge.test.ts)
+// ---------------------------------------------------------------------------
+
+test "sync l4c: phone lowercase vs Mac Title-case converges, idles, nothing multiplies" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [
+                ("Work/standup.md", std.bytes.of_str("# standup\n")),
+                ("Work/plan.md", std.bytes.of_str("# plan\n")),
+                ("Personal/groceries.md", std.bytes.of_str("# groceries\n")),
+                ("Reading/books.md", std.bytes.of_str("# books\n")),
+                ("assets/2026/10/pic.png", sync_blob(4096u64, 1u64)),
+                ("Work/diagram.png", sync_blob(4096u64, 2u64))
+            ],
+            [
+                ("work/phone-idea.md", std.bytes.of_str("# idea from phone\n")),
+                ("personal/todo.md", std.bytes.of_str("# todo\n"))
+            ]
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        sync_set_heal(phone)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            let _ = sync_run_plain(opts)?
+            assert sync_converged(phone, mac)
+            // The phone adopts the Mac's spelling — Mac folders are never renamed.
+            let mp = sync_ci_paths(mac)
+            assert sync_paths_with_prefix(mp.view_of(), "work/") == 0u64
+            assert sync_paths_with_prefix(mp.view_of(), "personal/") == 0u64
+            match sync_mem_text(phone, "Work/phone-idea.md") {
+                Option.Some(t) => assert t == "# idea from phone\n",
+                Option.None => assert false
+            }
+            let applies_before = std.sync.Shared.with_mutex(remote, { s => s.changed.len() })
+            let writes_before = std.sync.Shared.with_mutex(mac, { s => s.writes })
+            let i = 0u64
+            while i < 5u64 {
+                let r = sync_run_plain(opts)?
+                assert sync_work(r) == 0u64
+                i += 1u64
+            }
+            assert std.sync.Shared.with_mutex(remote, { s => s.changed.len() }) == applies_before
+            assert std.sync.Shared.with_mutex(mac, { s => s.writes }) == writes_before
+            // Nothing multiplied.
+            assert sync_mem_paths(phone).len() == 8u64
+            assert sync_ci_paths(mac).len() == 8u64
+        }
+    }
+}
+
+test "sync l4c: a lowercase Mac vault and a Title-case phone converge too (Mac spelling wins)" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [("work/a.md", std.bytes.of_str("a\n"))],
+            [("Work/b.md", std.bytes.of_str("b\n"))]
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        sync_set_heal(phone)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            let _ = sync_run_plain(opts)?
+            assert sync_converged(phone, mac)
+            match sync_mem_text(phone, "work/b.md") {
+                Option.Some(t) => assert t == "b\n",
+                Option.None => assert false
+            }
+            let n = std.sync.Shared.with_mutex(remote, { s => s.changed.len() })
+            let i = 0u64
+            while i < 3u64 {
+                let r = sync_run_plain(opts)?
+                assert sync_work(r) == 0u64
+                i += 1u64
+            }
+            assert std.sync.Shared.with_mutex(remote, { s => s.changed.len() }) == n
+        }
+    }
+}
+
+test "sync l4c: edits keep flowing after a case adoption, nothing deleted on the Mac" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [("Work/a.md", std.bytes.of_str("one\n"))],
+            [("work/seed.md", std.bytes.of_str("s\n"))]
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        sync_set_heal(phone)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            let _ = sync_run_plain(opts)?
+            let _ = std.sync.Shared.with_mutex(phone, { s =>
+                sync_mem_write_in(mut s, "Work/a.md", std.bytes.of_str("two\n"))
+                0u64
+            })
+            let r = sync_run_plain(opts)?
+            assert r.pushed == 1u64
+            assert r.deleted == 0u64
+            match sync_ci_text(mac, "Work/a.md") {
+                Option.Some(t) => assert t == "two\n",
+                Option.None => assert false
+            }
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                s.writes += 1u64
+                sync_ci_write_in(mut s.entries, "Work/a.md", std.bytes.of_str("three\n"))
+                0u64
+            })
+            let r2 = sync_run_plain(opts)?
+            assert r2.pulled == 1u64
+            match sync_mem_text(phone, "Work/a.md") {
+                Option.Some(t) => assert t == "three\n",
+                Option.None => assert false
+            }
+            assert sync_converged(phone, mac)
+        }
+    }
+}
+
+test "sync l4c: independent adjacent-line edits merge into the same note on both devices" {
+    provide { std.sys.Clock.Test } {
+        let path = "Work/a.md"
+        let original = "first\nsecond\nthird\n"
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [(path.clone(), std.bytes.of_str(original))],
+            []
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                s.writes += 1u64
+                sync_ci_write_in(mut s.entries, path.clone(), std.bytes.of_str("first\nSECOND\nthird\n"))
+                0u64
+            })
+            let _ = std.sync.Shared.with_mutex(phone, { s =>
+                sync_mem_write_in(mut s, path.clone(), std.bytes.of_str("FIRST\nsecond\nthird\n"))
+                0u64
+            })
+            let report = sync_run_plain(opts)?
+            assert report.conflicts.len() == 0u64
+            assert report.merged == 1u64
+            match sync_ci_text(mac, path) {
+                Option.Some(t) => assert t == "FIRST\nSECOND\nthird\n",
+                Option.None => assert false
+            }
+            match sync_mem_text(phone, path) {
+                Option.Some(t) => assert t == "FIRST\nSECOND\nthird\n",
+                Option.None => assert false
+            }
+            let mp = sync_ci_paths(mac)
+            let c = 0u64
+            let i = 0u64
+            while i < mp.len() { if std.text.contains(mp[i], "(conflict") { c += 1u64 }; i += 1u64 }
+            assert c == 0u64
+            assert sync_converged(phone, mac)
+        }
+    }
+}
+
+test "sync l4c: a missing base-text cache is rebuilt before later edits need it" {
+    provide { std.sys.Clock.Test } {
+        let path = "Work/a.md"
+        let original = "Send it to Alice before Friday.\n"
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [(path.clone(), std.bytes.of_str(original))],
+            []
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            // The checkpoint cached the base text (the oracle's saveBase hook
+            // asserts it); find the base hash and wipe the cache.
+            let base_hash = std.sync.Shared.with_mutex(state, { s =>
+                return match std.Map.lookup_str(s.base, path.clone()) {
+                    Option.Some(h) => h,
+                    Option.None => ""
+                }
+            })
+            assert base_hash != ""
+            let _ = std.sync.Shared.with_mutex(state, { s =>
+                std.Map.clear(mut s.texts)
+                0u64
+            })
+            let _ = sync_run_plain(opts)?
+            // Rebuilt by the repair path before any edit needs it.
+            let has = std.sync.Shared.with_mutex(state, { s => std.Map.contains_str(s.texts, base_hash) })
+            assert has
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                s.writes += 1u64
+                sync_ci_write_in(mut s.entries, path, std.bytes.of_str("Send it to Alex before Friday.\n"))
+                0u64
+            })
+            let _ = std.sync.Shared.with_mutex(phone, { s =>
+                sync_mem_write_in(mut s, path, std.bytes.of_str("Send it to Alice before Monday.\n"))
+                0u64
+            })
+            let report = sync_run_plain(opts)?
+            assert report.conflicts.len() == 0u64
+            match sync_ci_text(mac, path) {
+                Option.Some(t) => assert t == "Send it to Alex before Monday.\n",
+                Option.None => assert false
+            }
+            assert sync_converged(phone, mac)
+        }
+    }
+}
+
+test "sync l4c: a phone stuck in the old loop (stale base, lowercase copies) recovers without deleting" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [("Work/a.md", std.bytes.of_str("a\n")), ("Work/b.md", std.bytes.of_str("b\n"))],
+            [("work/a.md", std.bytes.of_str("a\n")), ("work/b.md", std.bytes.of_str("b\n"))]
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        sync_set_heal(phone)
+        let _ = std.sync.Shared.with_mutex(state, { s =>
+            std.Map.put(mut s.base, "Work/a.md", "stale")
+            std.Map.put(mut s.base, "work/b.md", "stale")
+            0u64
+        })
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let r = sync_run_plain(opts)?
+            assert r.deleted == 0u64
+            let mp = sync_ci_paths(mac)
+            assert mp.len() == 2u64
+            assert sync_converged(phone, mac)
+            let r2 = sync_run_plain(opts)?
+            assert sync_work(r2) == 0u64
+        }
+    }
+}
+
+test "sync l4c: assets converge both ways byte-exact, then idle" {
+    provide { std.sys.Clock.Test } {
+        let big = sync_blob(3u64 * 1024u64 * 1024u64, 9u64)
+        let from_phone = sync_blob(100_000u64, 4u64)
+        let audio = sync_blob(200_000u64, 5u64)
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [
+                ("assets/a.png", sync_blob(4096u64, 3u64)),
+                ("notes/with image.md", std.bytes.of_str("![](../assets/a.png)\n")),
+                ("assets/big.png", big.clone())
+            ],
+            [("assets/from-phone.jpg", from_phone.clone()), ("assets/audio.m4a", audio.clone())]
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            assert sync_converged(phone, mac)
+            let pb = std.sync.Shared.with_mutex(phone, { s =>
+                return match std.Map.lookup_str(s.files, "assets/big.png") {
+                    Option.Some(d) => d,
+                    Option.None => Vec.new<u8>()
+                }
+            })
+            assert pb == big
+            let am = std.sync.Shared.with_mutex(mac, { s => sync_ci_read_in(s.entries, "assets/audio.m4a") })
+            match am {
+                Option.Some(d) => assert d == audio,
+                Option.None => assert false
+            }
+            let r = sync_run_plain(opts)?
+            assert sync_work(r) == 0u64
+        }
+    }
+}
+
+test "sync l4c: a fresh phone pulls a 300-note Mac vault in one run, then idles" {
+    provide { std.sys.Clock.Test } {
+        let mac_init = Vec.new<(str, Vec<u8>)>()
+        let i = 0u64
+        while i < 300u64 {
+            let dir = if i % 3u64 == 0u64 { "Work" } else if i % 3u64 == 1u64 { "Personal" } else { "Ideas/Sub" }
+            let p = std.text.concat(dir, std.text.concat("/note ", std.text.concat("${i}", ".md")))
+            mac_init.push((p, std.bytes.of_str(std.text.concat("# note ", std.text.concat("${i}\n\nbody ", "${i}\n")))))
+            i += 1u64
+        }
+        let (phone, mac, state, partial, remote) = sync_setup(mac_init, [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let r = sync_run_plain(opts)?
+            assert r.pulled == 300u64
+            assert sync_converged(phone, mac)
+            let base_len = std.sync.Shared.with_mutex(state, { s => s.base.len() })
+            assert base_len == 300u64
+            let r2 = sync_run_plain(opts)?
+            assert sync_work(r2) == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tombstones, repair, guards (converge.test.ts + e2e.test.ts)
+// ---------------------------------------------------------------------------
+
+/// The oracle's `deleted()`: phone pulls Work/a.md, deletes it, syncs — the
+/// Mac copy is gone and the deletion remembered.
+priv fn sync_deleted_setup() -> (
+    std.sync.Shared<std.sync.Mutex<SyncMemStore>>,
+    std.sync.Shared<std.sync.Mutex<SyncCiStore>>,
+    std.sync.Shared<std.sync.Mutex<SyncStateStore>>,
+    std.sync.Shared<std.sync.Mutex<SyncPartialStore>>,
+    std.sync.Shared<std.sync.Mutex<SyncRemoteStore>>)
+needs { } fails { SyncRunError, std.sys.IoError }
+{
+    let store = sync_setup([("Work/a.md", std.bytes.of_str("A\n"))], [])
+    let phone = store.0
+    let mac = store.1
+    let state = store.2
+    let partial = store.3
+    let remote = store.4
+    errdefer std.sync.Shared.release_mutex(move phone)
+    errdefer std.sync.Shared.release_mutex(move mac)
+    errdefer std.sync.Shared.release_mutex(move state)
+    errdefer std.sync.Shared.release_mutex(move partial)
+    errdefer std.sync.Shared.release_mutex(move remote)
+    provide { std.sys.Clock.Test } {
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let r = sync_run_plain(sync_test_opts(true))?
+            assert r.pulled == 1u64
+        }
+        let _ = std.sync.Shared.with_mutex(phone, { s =>
+            let _ = sync_mem_remove_in(mut s, "Work/a.md")
+            0u64
+        })
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let r = sync_run_plain(sync_test_opts(true))?
+            assert r.deleted == 1u64
+        }
+    }
+    return (phone, mac, state, partial, remote)
+}
+
+priv fn sync_mem_remove_in(mut s: SyncMemStore, p: str) -> bool {
+    let had = std.Map.contains_str(s.files, p)
+    let _ = std.Map.remove(mut s.files, p.clone())
+    if had { s.trashed.push(p.clone()) }
+    return true
+}
+
+test "sync l4c: a tombstoned deletion re-deletes an unchanged copy, never pulls it" {
+    let (phone, mac, state, partial, remote) = sync_deleted_setup()?
+    defer std.sync.Shared.release_mutex(move phone)
+    defer std.sync.Shared.release_mutex(move mac)
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.release_mutex(move partial)
+    defer std.sync.Shared.release_mutex(move remote)
+    provide { std.sys.Clock.Test } {
+        // Trash restore / an offline device / an editor re-saving the same bytes.
+        let _ = std.sync.Shared.with_mutex(mac, { s =>
+            s.writes += 1u64
+            sync_ci_write_in(mut s.entries, "Work/a.md", std.bytes.of_str("A\n"))
+            0u64
+        })
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let r = sync_run_plain(sync_test_opts(true))?
+            assert r.deleted == 1u64
+            assert r.pulled == 0u64
+            assert sync_ci_paths(mac).len() == 0u64
+            assert sync_mem_paths(phone).len() == 0u64
+        }
+        // Still remembered, so a second stale copy is handled too.
+        let has = std.sync.Shared.with_mutex(state, { s => std.Map.contains_str(s.tombstones, "Work/a.md") })
+        assert has
+    }
+}
+
+test "sync l4c: a changed copy is an edit and wins over the deletion" {
+    let (phone, mac, state, partial, remote) = sync_deleted_setup()?
+    defer std.sync.Shared.release_mutex(move phone)
+    defer std.sync.Shared.release_mutex(move mac)
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.release_mutex(move partial)
+    defer std.sync.Shared.release_mutex(move remote)
+    provide { std.sys.Clock.Test } {
+        let _ = std.sync.Shared.with_mutex(mac, { s =>
+            s.writes += 1u64
+            sync_ci_write_in(mut s.entries, "Work/a.md", std.bytes.of_str("A edited\n"))
+            0u64
+        })
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let r = sync_run_plain(sync_test_opts(true))?
+            assert r.pulled == 1u64
+            match sync_mem_text(phone, "Work/a.md") {
+                Option.Some(t) => assert t == "A edited\n",
+                Option.None => assert false
+            }
+            match sync_ci_text(mac, "Work/a.md") {
+                Option.Some(t) => assert t == "A edited\n",
+                Option.None => assert false
+            }
+        }
+        let has = std.sync.Shared.with_mutex(state, { s => std.Map.contains_str(s.tombstones, "Work/a.md") })
+        assert !has
+    }
+}
+
+test "sync l4c: the same bytes with a new mtime are a deliberate restore" {
+    let (phone, mac, state, partial, remote) = sync_deleted_setup()?
+    defer std.sync.Shared.release_mutex(move phone)
+    defer std.sync.Shared.release_mutex(move mac)
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.release_mutex(move partial)
+    defer std.sync.Shared.release_mutex(move remote)
+    provide { std.sys.Clock.Test } {
+        let _ = std.sync.Shared.with_mutex(mac, { s =>
+            s.writes += 1u64
+            s.list_mtime = Option.Some(999u64)
+            sync_ci_write_in(mut s.entries, "Work/a.md", std.bytes.of_str("A\n"))
+            0u64
+        })
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let r = sync_run_plain(sync_test_opts(true))?
+            assert r.pulled == 1u64
+            match sync_mem_text(phone, "Work/a.md") {
+                Option.Some(t) => assert t == "A\n",
+                Option.None => assert false
+            }
+        }
+        let has = std.sync.Shared.with_mutex(state, { s => std.Map.contains_str(s.tombstones, "Work/a.md") })
+        assert !has
+    }
+}
+
+test "sync l4c: re-creating the note on the phone clears the tombstone" {
+    let (phone, mac, state, partial, remote) = sync_deleted_setup()?
+    defer std.sync.Shared.release_mutex(move phone)
+    defer std.sync.Shared.release_mutex(move mac)
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.release_mutex(move partial)
+    defer std.sync.Shared.release_mutex(move remote)
+    provide { std.sys.Clock.Test } {
+        let _ = std.sync.Shared.with_mutex(phone, { s =>
+            sync_mem_write_in(mut s, "Work/a.md", std.bytes.of_str("A\n"))
+            0u64
+        })
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let r = sync_run_plain(sync_test_opts(true))?
+            assert r.pushed == 1u64
+            match sync_ci_text(mac, "Work/a.md") {
+                Option.Some(t) => assert t == "A\n",
+                Option.None => assert false
+            }
+        }
+        let has = std.sync.Shared.with_mutex(state, { s => std.Map.contains_str(s.tombstones, "Work/a.md") })
+        assert !has
+    }
+}
+
+test "sync l4c: a tombstone expires after the TTL so a restore sticks" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup([("Work/a.md", std.bytes.of_str("A\n"))], [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            let _ = std.sync.Shared.with_mutex(phone, { s =>
+                let _ = sync_mem_remove_in(mut s, "Work/a.md")
+                0u64
+            })
+            let _ = sync_run_plain(opts)?
+            let has = std.sync.Shared.with_mutex(state, { s => std.Map.contains_str(s.tombstones, "Work/a.md") })
+            assert has
+            // Past the TTL: the memory window is over, an intentional restore sticks.
+            std.sys.Clock.Test.advance(std.time.Duration { ns: (SYNC_TOMBSTONE_TTL_NS + 1u64).to_i64() })
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                s.writes += 1u64
+                sync_ci_write_in(mut s.entries, "Work/a.md", std.bytes.of_str("A\n"))
+                0u64
+            })
+            let r = sync_run_plain(opts)?
+            assert r.pulled == 1u64
+            match sync_mem_text(phone, "Work/a.md") {
+                Option.Some(t) => assert t == "A\n",
+                Option.None => assert false
+            }
+        }
+        let has = std.sync.Shared.with_mutex(state, { s => std.Map.contains_str(s.tombstones, "Work/a.md") })
+        assert !has
+    }
+}
+
+test "sync l4c: repair ignores tombstones and brings the file back" {
+    let (phone, mac, state, partial, remote) = sync_deleted_setup()?
+    defer std.sync.Shared.release_mutex(move phone)
+    defer std.sync.Shared.release_mutex(move mac)
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.release_mutex(move partial)
+    defer std.sync.Shared.release_mutex(move remote)
+    provide { std.sys.Clock.Test } {
+        let _ = std.sync.Shared.with_mutex(mac, { s =>
+            s.writes += 1u64
+            sync_ci_write_in(mut s.entries, "Work/a.md", std.bytes.of_str("A\n"))
+            0u64
+        })
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            opts.repair = true
+            let r = sync_run_plain(opts)?
+            assert r.deleted == 0u64
+            match sync_mem_text(phone, "Work/a.md") {
+                Option.Some(t) => assert t == "A\n",
+                Option.None => assert false
+            }
+            match sync_ci_text(mac, "Work/a.md") {
+                Option.Some(t) => assert t == "A\n",
+                Option.None => assert false
+            }
+        }
+        let has = std.sync.Shared.with_mutex(state, { s => std.Map.contains_str(s.tombstones, "Work/a.md") })
+        assert !has
+    }
+}
+
+test "sync l4c: repair pulls what the base wrongly thinks is synced, deletes nothing" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [
+                ("Work/a.md", std.bytes.of_str("a\n")),
+                ("Work/b.md", std.bytes.of_str("b\n")),
+                ("assets/p.png", sync_blob(4096u64, 1u64))
+            ],
+            [("Work/c.md", std.bytes.of_str("c\n"))]
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        // Corrupt base: claims the Mac files were synced (and since deleted here),
+        // so a normal run would trash them on the Mac.
+        let _ = std.sync.Shared.with_mutex(mac, { s => sync_ci_manifest_in(s.entries, 0u64) })
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            // Seed the base from the Mac's manifest.
+            let manifest = std.sync.Shared.with_mutex(mac, { m => sync_ci_manifest_in(m.entries, 0u64) })
+            let keys = std.Map.keys(manifest)
+            let ki = 0u64
+            let _ = std.sync.Shared.with_mutex(state, { s =>
+                while ki < keys.len() {
+                    let k = keys[ki].clone()
+                    match std.Map.lookup_str(manifest, k.clone()) {
+                        Option.Some(e) => std.Map.put(mut s.base, k, e.hash),
+                        Option.None => ()
+                    }
+                    ki += 1u64
+                }
+                0u64
+            })
+            let opts = sync_test_opts(true)
+            opts.repair = true
+            let r = sync_run_plain(opts)?
+            assert r.deleted == 0u64
+            let mp = sync_ci_paths(mac)
+            assert mp.len() == 4u64
+            assert sync_converged(phone, mac)
+            let r2 = sync_run_plain(opts)?
+            assert sync_work(r2) == 0u64
+        }
+    }
+}
+
+test "sync l4c: repair trashes heal bumps identical to their original" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [("Work/a.md", std.bytes.of_str("a\n"))],
+            [("Work/a.md", std.bytes.of_str("a\n")), ("Work/a 2.md", std.bytes.of_str("a\n"))]
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            opts.repair = true
+            let r = sync_run_plain(opts)?
+            assert r.cleaned == 1u64
+            let mp = sync_ci_paths(mac)
+            assert mp.len() == 1u64
+            assert sync_converged(phone, mac)
+        }
+    }
+}
+
+test "sync l4c: a big deletion is held, kept, or applied as asked" {
+    provide { std.sys.Clock.Test } {
+        let mac_init = Vec.new<(str, Vec<u8>)>()
+        let i = 0u64
+        while i < 20u64 {
+            mac_init.push((std.text.concat("work/n", std.text.concat("${i}", ".md")), std.bytes.of_str(std.text.concat("note ", "${i}\n"))))
+            i += 1u64
+        }
+        let (phone, mac, state, partial, remote) = sync_setup(mac_init, [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            assert sync_mem_paths(phone).len() == 20u64
+            // Mac loses a whole folder: the run holds and changes nothing.
+            let j = 0u64
+            while j < 15u64 {
+                let _ = std.sync.Shared.with_mutex(mac, { s =>
+                    let _ = sync_ci_remove_in(mut s.entries, std.text.concat("work/n", std.text.concat("${j}", ".md")))
+                    0u64
+                })
+                j += 1u64
+            }
+            let held_len = try {
+                let _ = sync_run_choice(opts, SyncGuardChoice.Hold)?
+                0u64
+            } catch {
+                SyncRunError.Held(d) => d.local.len()
+                _ => 0u64
+            }
+            assert held_len == 15u64
+            assert sync_mem_paths(phone).len() == 20u64
+            // "Keep" copies them back to the Mac.
+            let asked = 0u64
+            let r = sync_run(opts, { d => { asked += 1u64; SyncGuardChoice.Keep } }, { p => () }, { => false })?
+            assert asked == 1u64
+            assert r.pushed == 15u64
+            assert sync_ci_paths(mac).len() == 20u64
+            // A small deletion goes straight through.
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                let _ = sync_ci_remove_in(mut s.entries, "work/n0.md")
+                0u64
+            })
+            let small = sync_run_choice(opts, SyncGuardChoice.Hold)?
+            assert small.deleted == 1u64
+            let pp = sync_mem_paths(phone)
+            let has_n0 = false
+            let pi = 0u64
+            while pi < pp.len() { if pp[pi] == "work/n0.md" { has_n0 = true }; pi += 1u64 }
+            assert !has_n0
+            // "Apply" deletes them on the phone too.
+            let k = 1u64
+            while k < 15u64 {
+                let _ = std.sync.Shared.with_mutex(mac, { s =>
+                    let _ = sync_ci_remove_in(mut s.entries, std.text.concat("work/n", std.text.concat("${k}", ".md")))
+                    0u64
+                })
+                k += 1u64
+            }
+            let r2 = sync_run_choice(opts, SyncGuardChoice.Apply)?
+            assert r2.deleted == 14u64
+            assert sync_mem_paths(phone).len() == 5u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conflict copies (converge.test.ts)
+// ---------------------------------------------------------------------------
+
+const C1: str = "Work/a (conflict · Mac · 2026-10-19 1801).md"
+const C2: str = "Work/a (conflict · Mac · 2026-10-19 1802).md"
+const C3: str = "Work/a (conflict · Mac · 2026-10-19 1803).md"
+
+test "sync l4c: identical conflict copies are trashed on both sides and stay gone" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [
+                ("Work/a.md", std.bytes.of_str("A\n")),
+                (C1, std.bytes.of_str("A\n")),
+                (C2, std.bytes.of_str("B\n")),
+                (C3, std.bytes.of_str("B\n"))
+            ],
+            []
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)? // pull them all
+            let r = sync_run_plain(opts)?
+            assert r.cleaned == 2u64
+            let mp = sync_ci_paths(mac)
+            assert mp.len() == 2u64
+            assert mp[0] == C2
+            assert mp[1] == "Work/a.md"
+            assert sync_converged(phone, mac)
+            let r2 = sync_run_plain(opts)?
+            assert sync_work(r2) == 0u64
+        }
+    }
+}
+
+test "sync l4c: overlapping note edits stay inline in one file and converge on both devices" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup([("Work/a.md", std.bytes.of_str("line\n"))], [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                s.writes += 1u64
+                sync_ci_write_in(mut s.entries, "Work/a.md", std.bytes.of_str("mac\n"))
+                0u64
+            })
+            let _ = std.sync.Shared.with_mutex(phone, { s =>
+                sync_mem_write_in(mut s, "Work/a.md", std.bytes.of_str("phone\n"))
+                0u64
+            })
+            let r1 = sync_run_plain(opts)?
+            assert r1.conflicts.len() == 1u64
+            assert r1.conflicts[0] == "Work/a.md"
+            let mp1 = sync_ci_paths(mac)
+            assert mp1.len() == 1u64
+            let mt = sync_ci_text(mac, "Work/a.md")
+            let pt = sync_mem_text(phone, "Work/a.md")
+            match (mt, pt) {
+                (Option.Some(m), Option.Some(p)) => {
+                    assert m == p
+                    assert std.text.contains(m, "mac")
+                    assert std.text.contains(m, "phone")
+                }
+                _ => assert false
+            }
+            // Another incompatible edit replaces the earlier marker block in place;
+            // it never creates a sibling.
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                s.writes += 1u64
+                sync_ci_write_in(mut s.entries, "Work/a.md", std.bytes.of_str("mac\n"))
+                0u64
+            })
+            let _ = std.sync.Shared.with_mutex(phone, { s =>
+                sync_mem_write_in(mut s, "Work/a.md", std.bytes.of_str("phone again\n"))
+                0u64
+            })
+            let r2 = sync_run_plain(opts)?
+            assert r2.conflicts.len() == 1u64
+            let mp2 = sync_ci_paths(mac)
+            assert mp2.len() == 1u64
+            let mt2 = sync_ci_text(mac, "Work/a.md")
+            let pt2 = sync_mem_text(phone, "Work/a.md")
+            match (mt2, pt2) {
+                (Option.Some(m), Option.Some(p)) => {
+                    assert m == p
+                    assert std.text.contains(m, "mac")
+                    assert std.text.contains(m, "phone again")
+                }
+                _ => assert false
+            }
+            assert sync_converged(phone, mac)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resumable big files (resilience.test.ts)
+// ---------------------------------------------------------------------------
+
+test "sync l4c: a chunked download continues from the last chunk after a kill" {
+    provide { std.sys.Clock.Test } {
+        let big = sync_blob(6u64 * SYNC_TEST_CHUNK + 1234u64, 7u64)
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [("assets/video.m4a", big.clone()), ("Work/a.md", std.bytes.of_str("a\n"))],
+            []
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        let _ = std.sync.Shared.with_mutex(remote, { s =>
+            s.chunk_fail_at = Option.Some(4u64)
+            0u64
+        })
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let first: Option<SyncReport> = try { Option.Some(sync_run_plain(opts)?) } catch { e => Option.None }
+            assert first is .None
+            // Never a partial file in the vault.
+            let pp = sync_mem_paths(phone)
+            let has_video = false
+            let i = 0u64
+            while i < pp.len() { if pp[i] == "assets/video.m4a" { has_video = true }; i += 1u64 }
+            assert !has_video
+            let have = std.sync.Shared.with_mutex(partial, { s =>
+                return match std.Map.lookup_str(s.chunks, sync_sha256_hex(big.view_of())) {
+                    Option.Some(v) => v.len(),
+                    Option.None => 0u64
+                }
+            })
+            assert have == 3u64 * SYNC_TEST_CHUNK
+            let before = std.sync.Shared.with_mutex(remote, { s => s.chunk_calls })
+            let r = sync_run_plain(opts)?
+            assert r.resumed == 1u64
+            let after = std.sync.Shared.with_mutex(remote, { s => s.chunk_calls })
+            // 3 full chunks + the tail, not 7.
+            assert after - before == 4u64
+            match sync_mem_text(phone, "Work/a.md") {
+                Option.Some(t) => assert t == "a\n",
+                Option.None => assert false
+            }
+            let have2 = std.sync.Shared.with_mutex(partial, { s =>
+                return match std.Map.lookup_str(s.chunks, sync_sha256_hex(big.view_of())) {
+                    Option.Some(v) => v.len(),
+                    Option.None => 0u64
+                }
+            })
+            assert have2 == 0u64
+            assert sync_converged(phone, mac)
+        }
+    }
+}
+
+test "sync l4c: a chunked upload continues after a drop, even across a Mac restart" {
+    provide { std.sys.Clock.Test } {
+        let big = sync_blob(5u64 * SYNC_TEST_CHUNK + 99u64, 9u64)
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [("Work/a.md", std.bytes.of_str("a\n"))],
+            [("assets/rec.m4a", big.clone())]
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        let _ = std.sync.Shared.with_mutex(remote, { s =>
+            s.put_fail_at = Option.Some(4u64)
+            0u64
+        })
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let first: Option<SyncReport> = try { Option.Some(sync_run_plain(opts)?) } catch { e => Option.None }
+            assert first is .None
+            // Nothing half-written in the vault.
+            let mp = sync_ci_paths(mac)
+            let has_rec = false
+            let i = 0u64
+            while i < mp.len() { if mp[i] == "assets/rec.m4a" { has_rec = true }; i += 1u64 }
+            assert !has_rec
+            let before = std.sync.Shared.with_mutex(remote, { s => s.put_calls })
+            let r = sync_run_plain(opts)?
+            assert r.resumed == 1u64
+            let after = std.sync.Shared.with_mutex(remote, { s => s.put_calls })
+            // status probe + remaining chunks
+            assert after - before == 5u64
+            let got = std.sync.Shared.with_mutex(mac, { m =>
+                match sync_ci_read_in(m.entries, "assets/rec.m4a") {
+                    Option.Some(d) => d,
+                    Option.None => Vec.new<u8>()
+                }
+            })
+            assert got == big
+            assert sync_converged(phone, mac)
+        }
+    }
+}
+
+test "sync l4c: an older Mac (no chunks feature) syncs big files the old way" {
+    provide { std.sys.Clock.Test } {
+        let big = sync_blob(4u64 * SYNC_TEST_CHUNK, 3u64)
+        let (phone, mac, state, partial, remote) = sync_setup([("assets/x.bin", big.clone())], [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(false)
+            let r = sync_run_plain(opts)?
+            let calls = std.sync.Shared.with_mutex(remote, { s => s.chunk_calls })
+            assert calls == 0u64
+            let got = std.sync.Shared.with_mutex(phone, { m =>
+                match std.Map.lookup_str(m.files, "assets/x.bin") {
+                    Option.Some(d) => d,
+                    Option.None => Vec.new<u8>()
+                }
+            })
+            assert got == big
+            assert r.pulled == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Edits racing the sync (resilience.test.ts)
+// ---------------------------------------------------------------------------
+
+test "sync l4c: a phone edit landing mid-sync is never overwritten by the pull" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup([("Work/a.md", std.bytes.of_str("v1\n"))], [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                s.writes += 1u64
+                sync_ci_write_in(mut s.entries, "Work/a.md", std.bytes.of_str("mac v2\n"))
+                0u64
+            })
+            // The user types while the pull is in flight.
+            let _ = std.sync.Shared.with_mutex(remote, { s =>
+                s.racing_get = Option.Some(("Work/a.md", "phone v2\n"))
+                0u64
+            })
+            let r = sync_run_plain(opts)?
+            assert r.deferred == 1u64
+            match sync_mem_text(phone, "Work/a.md") {
+                Option.Some(t) => assert t == "phone v2\n",
+                Option.None => assert false
+            }
+            // Next run sees both edits: combine them or mark the overlapping hunk in place.
+            let _ = sync_run_plain(opts)?
+            match sync_mem_text(phone, "Work/a.md") {
+                Option.Some(t) => {
+                    assert std.text.contains(t, "phone v2")
+                    assert std.text.contains(t, "mac v2")
+                }
+                Option.None => assert false
+            }
+            assert sync_mem_paths(phone).len() == 1u64
+            assert sync_converged(phone, mac)
+        }
+    }
+}
+
+test "sync l4c: a Mac edit landing mid-sync is never clobbered by the push (expect check)" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup(
+            [("Work/a.md", std.bytes.of_str("v1\n")), ("Work/b.md", std.bytes.of_str("b\n"))],
+            []
+        )
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            let _ = std.sync.Shared.with_mutex(phone, { s =>
+                sync_mem_write_in(mut s, "Work/a.md", std.bytes.of_str("phone v2\n"))
+                0u64
+            })
+            let _ = std.sync.Shared.with_mutex(phone, { s =>
+                let _ = sync_mem_remove_in(mut s, "Work/b.md")
+                0u64
+            })
+            // Edited on the Mac after the manifest: the apply defers both.
+            let _ = std.sync.Shared.with_mutex(remote, { s =>
+                s.racing_apply.push(("Work/a.md", "mac v2\n"))
+                s.racing_apply.push(("Work/b.md", "b edited on mac\n"))
+                0u64
+            })
+            let r = sync_run_plain(opts)?
+            assert r.deferred == 2u64
+            match sync_ci_text(mac, "Work/a.md") {
+                Option.Some(t) => assert t == "mac v2\n",
+                Option.None => assert false
+            }
+            match sync_ci_text(mac, "Work/b.md") {
+                Option.Some(t) => assert t == "b edited on mac\n",
+                Option.None => assert false
+            }
+            let _ = sync_run_plain(opts)?
+            let all = std.sync.Shared.with_mutex(mac, { s =>
+                let paths = sync_ci_paths_in(s)
+                let out = std.text.with_capacity(256u64)
+                let i = 0u64
+                while i < paths.len() {
+                    if i > 0u64 { std.text.push(mut out, "|") }
+                    match sync_ci_read_in(s.entries, paths[i]) {
+                        Option.Some(d) => std.text.push(mut out, std.text.from_utf8_lossy(d.view_of())),
+                        Option.None => ()
+                    }
+                    i += 1u64
+                }
+                return out
+            })
+            assert std.text.contains(all, "phone v2")
+            assert std.text.contains(all, "mac v2")
+            assert sync_converged(phone, mac)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Renames arrive as moves (renames.test.ts, engine level)
+// ---------------------------------------------------------------------------
+
+const SYNC_BODY: str = "# Untitled\n\n- milk\n- eggs\n- bread\n- coffee\n"
+const SYNC_TITLED: str = "# Groceries\n\n- milk\n- eggs\n- bread\n- coffee\n"
+
+test "sync l4c: Mac title rename (name + content change) → phone moves the note, nothing trashed" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup([("work/Untitled.md", std.bytes.of_str(SYNC_BODY))], [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            opts.fs_stat = false // the oracle's testkit MemFs has no stat
+            let _ = sync_run_plain(opts)?
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                let _ = sync_ci_remove_in(mut s.entries, "work/Untitled.md")
+                s.writes += 1u64
+                sync_ci_write_in(mut s.entries, "work/Groceries.md", std.bytes.of_str(SYNC_TITLED))
+                0u64
+            })
+            let r = sync_run_plain(opts)?
+            assert r.moved == 1u64
+            assert r.deleted == 0u64
+            assert r.moved_local.len() == 1u64
+            assert r.moved_local[0].from == "work/Untitled.md"
+            assert r.moved_local[0].to == "work/Groceries.md"
+            let trashed = std.sync.Shared.with_mutex(phone, { s => s.trashed.clone() })
+            assert trashed.len() == 0u64
+            let pp = sync_mem_paths(phone)
+            assert pp.len() == 1u64
+            assert pp[0] == "work/Groceries.md"
+            match sync_mem_text(phone, "work/Groceries.md") {
+                Option.Some(t) => assert t == SYNC_TITLED,
+                Option.None => assert false
+            }
+        }
+    }
+}
+
+test "sync l4c: phone renames (with a title edit) → Mac gets one move + write, never delete + add" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup([("work/Untitled.md", std.bytes.of_str(SYNC_BODY))], [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            let _ = std.sync.Shared.with_mutex(remote, { s => s.apply_log.clear() })
+            let _ = std.sync.Shared.with_mutex(phone, { s =>
+                sync_mem_write_in(mut s, "work/Groceries.md", std.bytes.of_str(SYNC_TITLED))
+                let _ = sync_mem_remove_in(mut s, "work/Untitled.md")
+                0u64
+            })
+            let _ = sync_run_plain(opts)?
+            let log = std.sync.Shared.with_mutex(remote, { s => s.apply_log.clone() })
+            assert log.len() == 1u64
+            assert log[0].moves.len() == 1u64
+            assert log[0].moves[0].from == "work/Untitled.md"
+            assert log[0].moves[0].to == "work/Groceries.md"
+            assert log[0].writes.len() == 1u64
+            assert log[0].writes[0] == "work/Groceries.md"
+            assert log[0].deletes.len() == 0u64
+            let mtrashed = std.sync.Shared.with_mutex(mac, { s => s.trashed.clone() })
+            assert mtrashed.len() == 0u64
+            match sync_ci_text(mac, "work/Groceries.md") {
+                Option.Some(t) => assert t == SYNC_TITLED,
+                Option.None => assert false
+            }
+            // A second run has nothing left to do: no duplicated content, no conflict copy.
+            let again = sync_run_plain(opts)?
+            assert again.conflicts.len() == 0u64
+            match sync_mem_text(phone, "work/Groceries.md") {
+                Option.Some(t) => assert t == SYNC_TITLED,
+                Option.None => assert false
+            }
+        }
+    }
+}
+
+test "sync l4c: a deferred delete keeps the base entry instead of forgetting the ancestor" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup([("work/a.md", std.bytes.of_str(SYNC_BODY))], [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            let _ = std.sync.Shared.with_mutex(phone, { s =>
+                let _ = sync_mem_remove_in(mut s, "work/a.md")
+                0u64
+            })
+            let butter = std.text.concat(SYNC_BODY, "- butter\n")
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                s.writes += 1u64
+                sync_ci_write_in(mut s.entries, "work/a.md", std.bytes.of_str(butter))
+                0u64
+            })
+            // The phone still sees the old manifest: it plans a delete against the
+            // old hash while the Mac already holds an edit.
+            let old_hash = sync_sha256_hex(std.bytes.of_str(SYNC_BODY).view_of())
+            let _ = std.sync.Shared.with_mutex(remote, { s =>
+                s.manifest_override = Option.Some(("work/a.md", old_hash.clone()))
+                0u64
+            })
+            let r = sync_run_plain(opts)?
+            assert r.deferred > 0u64
+            let base_h = std.sync.Shared.with_mutex(state, { s =>
+                return match std.Map.lookup_str(s.base, "work/a.md") {
+                    Option.Some(h) => h,
+                    Option.None => ""
+                }
+            })
+            assert base_h == old_hash
+            // Edit beats delete (by design): the Mac version arrives once.
+            let _ = std.sync.Shared.with_mutex(remote, { s =>
+                s.manifest_override = Option.None
+                0u64
+            })
+            let _ = sync_run_plain(opts)?
+            match sync_mem_text(phone, "work/a.md") {
+                Option.Some(t) => assert t == butter,
+                Option.None => assert false
+            }
+            let pp = sync_mem_paths(phone)
+            assert pp.len() == 1u64
+            assert pp[0] == "work/a.md"
+        }
+    }
+}
+
+test "sync l4c: an unrelated delete + new note stay a delete + pull" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup([("work/Old.md", std.bytes.of_str("old stuff\nmore old stuff\nand more\n"))], [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                let _ = sync_ci_remove_in(mut s.entries, "work/Old.md")
+                s.writes += 1u64
+                sync_ci_write_in(mut s.entries, "work/New.md", std.bytes.of_str("brand new\ncompletely different\ncontent\n"))
+                0u64
+            })
+            let r = sync_run_plain(opts)?
+            assert r.moved == 0u64
+            let trashed = std.sync.Shared.with_mutex(phone, { s => s.trashed.clone() })
+            assert trashed.len() == 1u64
+            assert trashed[0] == "work/Old.md"
+            let pp = sync_mem_paths(phone)
+            assert pp.len() == 1u64
+            assert pp[0] == "work/New.md"
+        }
+    }
+}
+
+test "sync l4c: an exact-content rename is still a plain move" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup([("a.md", std.bytes.of_str("same\n"))], [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            let _ = sync_run_plain(opts)?
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                let _ = sync_ci_remove_in(mut s.entries, "a.md")
+                s.writes += 1u64
+                sync_ci_write_in(mut s.entries, "b.md", std.bytes.of_str("same\n"))
+                0u64
+            })
+            let r = sync_run_plain(opts)?
+            assert r.moved_local.len() == 1u64
+            assert r.moved_local[0].from == "a.md"
+            assert r.moved_local[0].to == "b.md"
+            match sync_mem_text(phone, "b.md") {
+                Option.Some(t) => assert t == "same\n",
+                Option.None => assert false
+            }
+        }
+    }
+}
+
+test "sync l4c: no cached base text still pairs (compares against the surviving copy)" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup([("work/Untitled.md", std.bytes.of_str(SYNC_BODY))], [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let opts = sync_test_opts(true)
+            opts.fs_stat = false // the oracle's testkit MemFs has no stat
+            let _ = sync_run_plain(opts)?
+            let _ = std.sync.Shared.with_mutex(state, { s =>
+                std.Map.clear(mut s.texts)
+                0u64
+            })
+            let _ = std.sync.Shared.with_mutex(mac, { s =>
+                let _ = sync_ci_remove_in(mut s.entries, "work/Untitled.md")
+                s.writes += 1u64
+                sync_ci_write_in(mut s.entries, "work/Groceries.md", std.bytes.of_str(SYNC_TITLED))
+                0u64
+            })
+            let r = sync_run_plain(opts)?
+            assert r.moved_local.len() == 1u64
+            let pp = sync_mem_paths(phone)
+            assert pp.len() == 1u64
+            assert pp[0] == "work/Groceries.md"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Progress (engine.ts Progress)
+// ---------------------------------------------------------------------------
+
+test "sync l4c: progress reports every stage and finishes Done" {
+    provide { std.sys.Clock.Test } {
+        let (phone, mac, state, partial, remote) = sync_setup([("Work/a.md", std.bytes.of_str("a\n"))], [])
+        defer std.sync.Shared.release_mutex(move phone)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex(move partial)
+        defer std.sync.Shared.release_mutex(move remote)
+        provide { SyncFs.Mem(phone), SyncState.Mem(state), SyncPartial.Mem(partial), SyncRemote.Direct(remote, mac, phone) } {
+            let count = 0u64
+            let stages = Vec.new<SyncStage>()
+            let opts = sync_test_opts(true)
+            let r = sync_run(opts, { d => SyncGuardChoice.Apply }, { p => { let _ = stages.push(p.stage); count += 1u64; () } }, { => false })?
+            assert r.pulled == 1u64
+            // Forced emissions: the initial comparing, downloading, applying and done.
+            assert count >= 4u64
+            assert stages[0] == SyncStage.Comparing
+            assert stages[count - 1u64] == SyncStage.Done
+            let saw_dl = false
+            let saw_ap = false
+            let i = 0u64
+            while i < count {
+                if stages[i] == SyncStage.Downloading { saw_dl = true }
+                if stages[i] == SyncStage.Applying { saw_ap = true }
+                i += 1u64
+            }
+            assert saw_dl
+            assert saw_ap
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two phones at once (resilience.test.ts — sequential here; the oracle runs
+// them concurrently and the handler serializes the applies)
+// ---------------------------------------------------------------------------
+
+test "sync l4c: two phones at once — applies serialize, both converge" {
+    provide { std.sys.Clock.Test } {
+        let mac_init = Vec.new<(str, Vec<u8>)>()
+        let i = 0u64
+        while i < 20u64 {
+            mac_init.push((std.text.concat("Work/n", std.text.concat("${i}", ".md")), std.bytes.of_str(std.text.concat("# Work ", "${i}\n\nbody\n"))))
+            i += 1u64
+        }
+        let a_init = Vec.new<(str, Vec<u8>)>()
+        let j = 0u64
+        while j < 15u64 {
+            a_init.push((std.text.concat("A/n", std.text.concat("${j}", ".md")), std.bytes.of_str(std.text.concat("# A ", "${j}\n\nbody\n"))))
+            j += 1u64
+        }
+        let b_init = Vec.new<(str, Vec<u8>)>()
+        let k = 0u64
+        while k < 15u64 {
+            b_init.push((std.text.concat("B/n", std.text.concat("${k}", ".md")), std.bytes.of_str(std.text.concat("# B ", "${k}\n\nbody\n"))))
+            k += 1u64
+        }
+        let (phone_a, mac, sa, pa, ra) = sync_setup(mac_init, a_init)
+        let (phone_b, mac_b, sb, pb, rb) = sync_setup([], b_init)
+        defer std.sync.Shared.release_mutex(move phone_a)
+        defer std.sync.Shared.release_mutex(move mac)
+        defer std.sync.Shared.release_mutex(move sa)
+        defer std.sync.Shared.release_mutex(move pa)
+        defer std.sync.Shared.release_mutex(move ra)
+        defer std.sync.Shared.release_mutex(move phone_b)
+        defer std.sync.Shared.release_mutex(move mac_b)
+        defer std.sync.Shared.release_mutex(move sb)
+        defer std.sync.Shared.release_mutex(move pb)
+        defer std.sync.Shared.release_mutex(move rb)
+        provide { SyncFs.Mem(phone_a), SyncState.Mem(sa), SyncPartial.Mem(pa), SyncRemote.Direct(ra, mac, phone_a) } {
+            let _ = sync_run_plain(sync_test_opts(true))?
+        }
+        provide { SyncFs.Mem(phone_b), SyncState.Mem(sb), SyncPartial.Mem(pb), SyncRemote.Direct(rb, mac, phone_b) } {
+            let _ = sync_run_plain(sync_test_opts(true))?
+        }
+        provide { SyncFs.Mem(phone_a), SyncState.Mem(sa), SyncPartial.Mem(pa), SyncRemote.Direct(ra, mac, phone_a) } {
+            let _ = sync_run_plain(sync_test_opts(true))?
+        }
+        provide { SyncFs.Mem(phone_b), SyncState.Mem(sb), SyncPartial.Mem(pb), SyncRemote.Direct(rb, mac, phone_b) } {
+            let _ = sync_run_plain(sync_test_opts(true))?
+        }
+        assert sync_ci_paths(mac).len() == 50u64
+        assert sync_converged(phone_a, mac)
+        assert sync_converged(phone_b, mac)
+    }
+}

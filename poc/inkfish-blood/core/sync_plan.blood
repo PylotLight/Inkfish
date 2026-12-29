@@ -33,6 +33,7 @@ pub struct SyncTombstone {
     pub at: u64
 }
 
+@derive(std.Eq)
 pub enum SyncMergeKind {
     Note
     Daily
@@ -325,6 +326,7 @@ pub fn sync_needed_from_remote(ops: [SyncOp], local: std.Map<str, SyncEntry>) ->
 // resolveMerge
 // ---------------------------------------------------------------------------
 
+@derive(std.Eq)
 pub enum SyncWriteSide {
     Local
     Remote

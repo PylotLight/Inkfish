@@ -645,3 +645,112 @@ wire, no app UI: those are L4c/L4d/L4e.
 - All L1–L4a carries. Plus: the planner has not met the engine yet —
   runSync's batching/guards/checkpoints (L4c), the wire (L4d) and the Mac
   sync panel (L4e) still need to consume these ops on both platforms.
+
+## L4c — Engine port: runSync + the four capabilities (`inkfish_core`) — 30 December 2026
+
+Third L4 slice: `src/shared/sync/engine.ts` (999 lines) ported to Blood — the
+session that decides and applies everything — over four capability services,
+with the testkit doubles (MemFs+heal, CiFs, MemState, memPartials, a wired
+remote with fault injection) as service layers. 36 new tests; 154/154.
+
+### What ships
+
+- `core/sync_engine.blood` —
+  - **Services**: `SyncFs` (list/read/write/remove/move/stat),
+    `SyncPartial` (chunk resume store), `SyncRemote` (manifest/get/apply/
+    chunk/put), `SyncState` (base/tombstones/cached texts). `remove`/`move`
+    return `bool` (false = the oracle's silent no-op); the oracle's optional
+    methods become `SyncRunOpts` flags (`fs_stat`, `fs_partial`,
+    `remote_chunks` — the latter is the peer's `chunks` feature).
+  - **Constants** (ns clock): CHUNK_MIN/SIZE 6/2 MiB, BATCH_BYTES 4 MiB,
+    BATCH_FILES 200, GUARD_MIN 10 (+ the 20% share as `n*5 >= total`),
+    TOMBSTONE_TTL 90 d, MAX_TOMBSTONES 10 000, PROGRESS_THROTTLE 250 ms,
+    RENAME_TEXT_MAX 1 MiB.
+  - **`sync_run`**: the full session — case adoption, rebase, repair filter,
+    tombstone expiry, redundant-copy trash, plan, pairRenames, the deletion
+    guard (hold/keep/apply), batched hash-checked pulls (notes first,
+    smallest-first), resumable chunked downloads through `SyncPartial`, the
+    checkpoint, the ops loop (pull/push/delete/move/merge with the numbered
+    conflict-copy minting), push reads, size-bounded upload batches (moves
+    ride the first, deletes the last), chunked resumable uploads, expect
+    deferrals, tombstone remember/prune, base commit + text cache +
+    keepBase restoration, post-apply case adoption.
+  - Pure helpers: `sync_is_text`, `sync_transfer_order`,
+    `sync_batch_path_starts`/`sync_batch_write_starts` (split points),
+    `sync_big_deletion`.
+- `core/sync_engine_tests.blood` — the testkit as **service layers over
+  `Shared<Mutex<Store>>` state**: `SyncFs.Mem` (+ the Android `heal` port),
+  `SyncFs.Ci` (APFS case-folding), `SyncState.Mem`, `SyncPartial.Mem`,
+  `SyncRemote.Direct` (with the oracle's fault injections: failing chunk/put
+  calls, a phone edit racing a get, Mac writes racing an apply, a stale
+  manifest). 36 tests porting converge/resilience/renames/e2e cases.
+
+### The exit gates — how each passes
+
+- **Engine parity with the oracle's test suites**: converge (case-adoption
+  regression with heal, lowercase-Mac/Title-case phone, edits keep flowing
+  after adoption, adjacent-line merges, base-text cache rebuild, stuck-loop
+  recovery, byte-exact assets, 300-note one-run pull), conflict copies
+  (redundant trash, overlapping inline edits), repair (wrong-base pull,
+  bump trash), tombstones (re-delete/changed-wins/restore/clear/TTL-expiry/
+  repair-ignore), the guard (held with the 15-file payload, keep copies
+  back, small deletes through, apply), chunked download resume (3 chunks
+  kept, 4 more calls, `resumed=1`), chunked upload resume (probe + remaining
+  chunks across the "restart"), older-Mac no-chunks, both race tests
+  (`deferred=1`/`deferred=2` with the expect check), six rename-pipeline
+  tests (title rename → move+pull, phone rename → one move+write apply log,
+  deferred delete keeps the ancestor, unrelated delete+add, exact rename,
+  no-cached-base pairing), progress stages ending Done, and two phones
+  converging against one Mac.
+- **Gates:** `bash build.sh test` **154/154** (118 before), `check` ok,
+  `audit` ok, `build` ok.
+
+### Measurements (this machine, in-memory doubles, `Clock.Live`)
+
+- 300-note vault from scratch: **6 µs** per file-batch run (pulled=300);
+  idle convergence run: **1 µs** (work=0, ten-run average).
+- 12 MiB asset over 192 chunked 64 KiB pieces: **206 ms** (~1.1 ms/chunk —
+  the copies and the final hash dominate; small files are map operations).
+- 5-line note three-way merge through a full sync: **119 µs** (clean).
+
+### Design notes worth keeping
+
+- **Sequential port of the async engine**: `mapLimit`/`Promise.all` become
+  loops. The `SyncReport` (counts + paths) is order-independent, so parity
+  holds; only wall time differs. The progress trailing timer is dropped (a
+  throttled step is lost instead of re-emitted — recorded gap; stage/total/
+  finish always emit).
+- **Layer state via `Shared<Mutex<Store>>`**: Blood layers take `view`
+  constructor params; view fields are read-only, so each store is a
+  `Shared<Mutex<…>>` handle the layer mutates with `with_mutex` — and the
+  test keeps its own handle to inspect/mutate between runs. A store holding
+  `Shared` handles inside is itself linear: `release_mutex` needs `Discard`,
+  so the handles ride as *layer constructor params* (`SyncRemote.Direct(
+  remote, mac, phone)`) instead, keeping every store discardable.
+- **Linear handles + `?`**: a priv fn with `?` exits early on failure, so
+  every linear local needs an `errdefer` release (or a return on the success
+  path) — "consume on every exit path" is checked per path.
+- **The prefetched-union filter bug**: the oracle filters the whole
+  pull ∪ merge set against `prefetched` before fetching; the port filtered
+  only the merge side, so a rename-paired pull was fetched *and* written by
+  the download phase, then overwritten by the move that followed — caught by
+  the title-rename test, fixed by filtering the pull side too.
+- **`fs.stat` semantics matter for renames**: the oracle's testkit `MemFs`
+  has no `stat` (editedSince always false) while `Phone` does; the port
+  exposes it as `SyncRunOpts.fs_stat`, and the rename tests run with it off
+  exactly like the oracle's doubles.
+- **Blood syntax settled here**: `@derive(std.Copy, std.Eq)` on unit enums
+  (enum fields MOVE out of structs otherwise — `mut_place_empty`);
+  `try { expr? } catch { E => default }` is the universal catch (a catch
+  default must match the expression's type); `fail E.Variant(x)` throws;
+  `r#move` for keyword-named service ops; closures passed inline may capture
+  and mutate outer lets; `let _ = v.field` consumes fields but not a
+  `Shared` payload (those need `release`); multi-arg closures are
+  `|a: T, b: U| -> R`.
+
+### Not verified (carried forward)
+
+- All L1–L4b carries. Plus: the engine has met no wire yet (L4d: the HTTP
+  server/client + log persistence + two-peers-real-sockets), no Mac sync
+  panel (L4e) and no Android host (L4f) — "actual Mac/Android encrypted LAN
+  sync" still awaits the device or an emulator.

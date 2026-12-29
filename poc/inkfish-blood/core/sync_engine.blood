@@ -1,0 +1,1594 @@
+/// Sync engine — ported from `src/shared/sync/engine.ts`: one sync session,
+/// run by the phone against the Mac. Platform code supplies the file system
+/// (`SyncFs`, plus the `SyncPartial` store for resumable big files), the
+/// remote (`SyncRemote`) and the per-peer state (`SyncState`); this decides
+/// and applies everything. Safe to re-run: an interrupted session just leaves
+/// a stale base, and the next run re-plans from the real files.
+///
+/// Port notes (parity measured in `sync_engine_tests.blood`, see I0_LEDGER L4c):
+/// - The oracle runs capability calls concurrently (`mapLimit`, `Promise.all`);
+///   the port runs them sequentially. The `SyncReport` (counts + paths) is
+///   identical; only wall time differs.
+/// - Progress throttling loses its trailing timer: a throttled step is dropped
+///   instead of re-emitted 250 ms later (stage/total/finish always emit).
+/// - The oracle's optional methods (`fs.stat`, `fs.partial`, `remote.put`,
+///   `remote.chunk`) become `SyncRunOpts` flags (`fs_stat`, `fs_partial`,
+///   `remote_chunks`); the services declare every op.
+/// - `SyncFs.remove` / `SyncFs.move` return `bool` (false = absent or failed,
+///   the oracle's silent no-op); callers that propagate failures use `?`.
+namespace inkfish_core
+
+// ---------------------------------------------------------------------------
+// Constants (ns clock — the oracle's ms values × 1 000 000)
+// ---------------------------------------------------------------------------
+
+/// Files at least this big go in resumable chunks when both sides support it.
+pub const SYNC_CHUNK_MIN: u64 = 6u64 * 1024u64 * 1024u64
+/// One resumable chunk.
+pub const SYNC_CHUNK_SIZE: u64 = 2u64 * 1024u64 * 1024u64
+/// Keep each get/apply request under ~4 MB of content.
+pub const SYNC_BATCH_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+/// …and under this many files, so one batch of notes doesn't hold everything up.
+pub const SYNC_BATCH_FILES: u64 = 200u64
+/// A sync that would delete this many files on one side, and this share of
+/// what's synced (20%: `n * 5 >= total`), asks first.
+pub const SYNC_GUARD_MIN: u64 = 10u64
+/// How long a deletion is remembered once its base entry is gone.
+pub const SYNC_TOMBSTONE_TTL_NS: u64 = 90u64 * 24u64 * 60u64 * 60u64 * 1_000_000_000u64
+/// Oldest tombstones are dropped past this, so the state file stays small.
+pub const SYNC_MAX_TOMBSTONES: u64 = 10_000u64
+/// Progress callbacks fire at most this often (plus per stage change/end).
+pub const SYNC_PROGRESS_THROTTLE_NS: u64 = 250u64 * 1_000_000u64
+/// Notes larger than this are never compared for rename pairing.
+pub const SYNC_RENAME_TEXT_MAX: u64 = 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Capabilities — the platform side of a session
+// ---------------------------------------------------------------------------
+
+/// size + mtime (same units as the manifest) — `SyncFs.stat`.
+pub struct SyncStat {
+    pub size: u64
+    pub mtime: u64
+}
+
+/// The local vault (phone-side): manifest, reads, atomic writes, removals,
+/// moves and liveness stats. `write`'s `hash` is the sha256 of `data` when
+/// the engine already knows it, so a hash cache can record it.
+pub service SyncFs {
+    /// Manifest of every syncable file. `fresh`: ignore any size/mtime hash
+    /// cache and rehash everything (repair).
+    fn list(fresh: bool) -> std.Map<str, SyncEntry> fails { std.sys.IoError }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError }
+    fn write(path: str, data: Vec<u8>, hash: str) fails { std.sys.IoError }
+    /// Remove (implementations may move to a local trash). `false` when the
+    /// file was already absent — the oracle's silent no-op.
+    fn remove(path: str) -> bool fails { std.sys.IoError }
+    /// `false` when the file was already absent.
+    fn r#move(from: str, to: str) -> bool fails { std.sys.IoError }
+    /// `None` when the file is missing — lets the engine notice a file that
+    /// changed while the sync ran and leave it for the next run.
+    fn stat(path: str) -> Option<SyncStat> fails { std.sys.IoError }
+}
+
+/// Append-only store of partial uploads/downloads, keyed by content hash.
+/// Survives app restarts (chunk resume).
+pub service SyncPartial {
+    fn size(key: str) -> u64 fails { std.sys.IoError }
+    fn append(key: str, data: Vec<u8>) fails { std.sys.IoError }
+    fn read(key: str) -> Vec<u8> fails { std.sys.IoError }
+    fn drop(key: str) fails { std.sys.IoError }
+}
+
+/// One file in an `apply`: `hash` is verified by the remote before writing;
+/// `expect` is the hash the remote had at this path when we planned (`None` =
+/// no file) — if it changed since, the remote leaves it for the next run.
+pub struct SyncApplyWrite {
+    pub path: str
+    pub data: Vec<u8>
+    pub hash: str
+    pub expect: Option<str>
+}
+
+/// One byte range of a big file (`None` from `SyncRemote.chunk` = gone).
+pub struct SyncChunkResult {
+    pub data: Vec<u8>
+    pub size: u64
+}
+
+/// Resumable upload of one big file. `offset: -1` asks how much the remote
+/// already has; `data: None` rides only on the probe.
+pub struct SyncPutReq {
+    pub path: str
+    pub hash: str
+    pub size: u64
+    pub offset: i64
+    pub data: Option<Vec<u8>>
+    pub expect: Option<str>
+}
+
+pub struct SyncPutResult {
+    pub have: u64
+    pub done: bool
+    pub deferred: bool
+}
+
+/// The other device (the Mac): manifest, batched gets and the apply.
+/// `chunk`/`put` are only called when the peer advertised `chunks`
+/// (`SyncRunOpts.remote_chunks`).
+pub service SyncRemote {
+    fn manifest() -> std.Map<str, SyncEntry> fails { std.sys.IoError }
+    fn get(paths: [str]) -> std.Map<str, Vec<u8>> fails { std.sys.IoError }
+    fn apply(moves: [SyncMove], writes: [SyncApplyWrite], deletes: [str], delete_expect: std.Map<str, str>) -> std.Map<str, SyncEntry> fails { std.sys.IoError }
+    fn chunk(path: str, offset: u64, length: u64) -> Option<SyncChunkResult> fails { std.sys.IoError }
+    fn put(req: SyncPutReq) -> SyncPutResult fails { std.sys.IoError }
+}
+
+/// Per-peer state: the last agreed base, deletion tombstones, and the cached
+/// texts of base versions (three-way merges of notes).
+pub service SyncState {
+    fn load_base() -> std.Map<str, str> fails { std.sys.IoError }
+    fn save_base(base: std.Map<str, str>) fails { std.sys.IoError }
+    fn load_tombstones() -> std.Map<str, SyncTombstone> fails { std.sys.IoError }
+    fn save_tombstones(t: std.Map<str, SyncTombstone>) fails { std.sys.IoError }
+    fn get_text(hash: str) -> Option<str> fails { std.sys.IoError }
+    fn has_text(hash: str) -> bool fails { std.sys.IoError }
+    fn put_text(hash: str, text: str) fails { std.sys.IoError }
+    /// Drop cached texts not in `keep`.
+    fn prune_texts(keep: [str]) fails { std.sys.IoError }
+}
+
+// ---------------------------------------------------------------------------
+// Reports, progress, errors, options
+// ---------------------------------------------------------------------------
+
+/// A file to push: path + content.
+pub struct SyncWriteData {
+    pub path: str
+    pub data: Vec<u8>
+}
+
+@derive(std.Copy, std.Eq)
+pub enum SyncStage {
+    Comparing
+    Downloading
+    Applying
+    Uploading
+    Done
+}
+
+/// Live progress (throttled; never per file). `finding` is the platform's
+/// (discovery); the engine starts at `comparing`.
+pub struct SyncProgressReport {
+    pub stage: SyncStage
+    /// Files done / total in this stage (downloading, uploading).
+    pub done: u64
+    pub total: u64
+    pub bytes_done: u64
+    pub bytes_total: u64
+    /// File being transferred, if any.
+    pub current: Option<str>
+    /// When the run started / the current stage started (epoch ns).
+    pub started_at: u64
+    pub stage_at: u64
+}
+
+/// What to do with a big deletion: apply it, keep the files (deleted ones are
+/// copied back from the side that still has them), or hold — stop this run
+/// before changing anything, and ask again next time.
+pub enum SyncGuardChoice {
+    Apply
+    Keep
+    Hold
+}
+
+/// The deletions in a plan, if they're big enough to ask about: files this
+/// sync would delete on each device, and everything synced before this run.
+pub struct SyncBigDelete {
+    pub local: Vec<str>
+    pub remote: Vec<str>
+    pub total: u64
+}
+
+pub struct SyncReport {
+    pub pulled: u64
+    pub pushed: u64
+    pub merged: u64
+    pub conflicts: Vec<str>
+    pub deleted: u64
+    pub moved: u64
+    /// Paths changed on this device by the sync (for re-reading lists).
+    pub changed_local: Vec<str>
+    /// Files this sync moved on this device (renames from the other side),
+    /// so open views can follow.
+    pub moved_local: Vec<SyncMove>
+    /// Local files renamed to the Mac's spelling of the same path.
+    pub adopted: u64
+    /// Redundant conflict copies (identical to what's kept) moved to trash.
+    pub cleaned: u64
+    /// Pulls skipped because the file changed (or arrived damaged) since the
+    /// manifest; next run retries.
+    pub skipped: u64
+    /// Changes left for the next run because a file was edited (here or on
+    /// the Mac) while this one ran.
+    pub deferred: u64
+    /// Big files that continued from an earlier, interrupted run.
+    pub resumed: u64
+    /// Wall time of the run (ms).
+    pub ms: u64
+}
+
+pub enum SyncRunError {
+    /// Stopped between steps (the cancel callback fired). Whatever landed
+    /// stays landed; the next run picks up from there.
+    Cancelled
+    /// A big deletion is waiting to be confirmed.
+    Held(SyncBigDelete)
+}
+
+pub struct SyncRunOpts {
+    /// Shown in conflict-copy names, e.g. "Mac".
+    pub remote_name: str
+    /// Conflict-copy stamp (the oracle's `opts.now`); 0 = clock now.
+    pub now_ns: i64
+    /// One-shot repair: rehash everything, ignore the saved base for files
+    /// one side lacks (so they're copied, never deleted), and trash
+    /// `name 2.md` bumps identical to `name.md`.
+    pub repair: bool
+    /// The peer advertised `chunks` (resumable big-file transfers).
+    pub remote_chunks: bool
+    /// The local fs has a partial store (chunked downloads).
+    pub fs_partial: bool
+    /// The local fs can stat (edit-during-sync detection).
+    pub fs_stat: bool
+    /// How long deletions are remembered; `None` = default TTL.
+    pub tombstone_ns: Option<u64>
+    /// Chunking thresholds; `None` = defaults. `chunk_min: u64.MAX` disables.
+    pub chunk_min: Option<u64>
+    pub chunk_size: Option<u64>
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+/// `\.(md|markdown|txt)$/i` — the same predicate mergeKind uses for notes.
+pub fn sync_is_text(path: str) -> bool {
+    let lower = std.text.lower(path)
+    return std.text.ends_with(lower, ".md") || std.text.ends_with(lower, ".markdown") || std.text.ends_with(lower, ".txt")
+}
+
+priv fn sync_entry_size(sizes: std.Map<str, SyncEntry>, p: str) -> u64 {
+    match std.Map.lookup_str(sizes, p) {
+        Option.Some(e) => e.size,
+        Option.None => 0u64
+    }
+}
+
+priv fn sync_vec_has(v: [str], x: str) -> bool {
+    let i = 0u64
+    while i < v.len() {
+        if v[i] == x { return true }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn sync_clone_map<V: std.Clone>(m: std.Map<str, V>) -> std.Map<str, V> {
+    let out = std.Map.new<str, V>()
+    let keys = std.Map.keys(m)
+    let i = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        match std.Map.lookup_str(m, k.clone()) {
+            Option.Some(v) => std.Map.put(mut out, k, v),
+            Option.None => ()
+        }
+        i += 1u64
+    }
+    return out
+}
+
+/// Notes first (small, what you're looking at), then everything else
+/// smallest-first.
+pub fn sync_transfer_order(paths: [str], sizes: std.Map<str, SyncEntry>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < paths.len() {
+        out.push(paths[i].clone())
+        i += 1u64
+    }
+    std.Vec.sort_by(mut out, |a: str, b: str| -> std.Ordering {
+        let ra = if sync_is_text(a) { 0u64 } else { 1u64 }
+        let rb = if sync_is_text(b) { 0u64 } else { 1u64 }
+        if ra != rb { return if ra < rb { std.Ordering.Less } else { std.Ordering.Greater } }
+        let sa = sync_entry_size(sizes, a.clone())
+        let sb = sync_entry_size(sizes, b.clone())
+        if sa != sb { return if sa < sb { std.Ordering.Less } else { std.Ordering.Greater } }
+        return std.text.cmp(a, b)
+    })
+    return out
+}
+
+/// Split points for size/file-count-bounded batches: batch k covers
+/// `[starts[k-1] or 0, starts[k] or paths.len())`. The first path of a batch
+/// may exceed the byte cap alone (the oracle never splits inside one file).
+pub fn sync_batch_path_starts(paths: [str], sizes: std.Map<str, SyncEntry>) -> Vec<u64> {
+    let starts = Vec.new<u64>()
+    let bytes = 0u64
+    let files = 0u64
+    let i = 0u64
+    while i < paths.len() {
+        let s = sync_entry_size(sizes, paths[i].clone())
+        if files > 0u64 && (bytes + s > SYNC_BATCH_BYTES || files >= SYNC_BATCH_FILES) {
+            starts.push(i)
+            bytes = 0u64
+            files = 0u64
+        }
+        files += 1u64
+        bytes += s
+        i += 1u64
+    }
+    return starts
+}
+
+pub fn sync_batch_write_starts(writes: [SyncWriteData]) -> Vec<u64> {
+    let starts = Vec.new<u64>()
+    let bytes = 0u64
+    let files = 0u64
+    let i = 0u64
+    while i < writes.len() {
+        let n = writes[i].data.len()
+        if files > 0u64 && (bytes + n > SYNC_BATCH_BYTES || files >= SYNC_BATCH_FILES) {
+            starts.push(i)
+            bytes = 0u64
+            files = 0u64
+        }
+        files += 1u64
+        bytes += n
+        i += 1u64
+    }
+    return starts
+}
+
+priv fn sync_batch_lo(starts: [u64], k: u64) -> u64 {
+    if k == 0u64 { return 0u64 }
+    return starts[k - 1u64]
+}
+
+priv fn sync_batch_hi(starts: [u64], k: u64, n: u64) -> u64 {
+    if k < starts.len() { return starts[k] }
+    return n
+}
+
+/// The deletions in a plan, if they're big enough to ask about.
+pub fn sync_big_deletion(ops: [SyncOp], base: std.Map<str, str>) -> Option<SyncBigDelete> {
+    let total = base.len()
+    let local = Vec.new<str>()
+    let remote = Vec.new<str>()
+    let i = 0u64
+    while i < ops.len() {
+        let o = ops[i].clone()
+        match move o {
+            SyncOp.DeleteLocal { path } => local.push(path),
+            SyncOp.DeleteRemote { path } => remote.push(path),
+            _ => ()
+        }
+        i += 1u64
+    }
+    // GUARD_SHARE = 0.2: n >= total * 0.2  ⟺  n * 5 >= total.
+    let big_local = local.len() >= SYNC_GUARD_MIN && local.len() * 5u64 >= total
+    let big_remote = remote.len() >= SYNC_GUARD_MIN && remote.len() * 5u64 >= total
+    if big_local || big_remote { return Option.Some(SyncBigDelete { local, remote, total }) }
+    return Option.None
+}
+
+/// Optional read: `None` on missing or unreadable (the oracle's try/catch).
+priv fn sync_read_opt(path: str) -> Option<Vec<u8>> needs { SyncFs } {
+    return try {
+        Option.Some(SyncFs.read(path)?)
+    } catch {
+        std.sys.IoError => Option.None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Progress (throttled; the oracle's trailing timer is dropped — recorded gap)
+// ---------------------------------------------------------------------------
+
+pub struct SyncProgressState {
+    pub stage: SyncStage
+    pub done: u64
+    pub total: u64
+    pub bytes_done: u64
+    pub bytes_total: u64
+    pub current: Option<str>
+    pub started_at: u64
+    pub stage_at: u64
+    pub last_emit: u64
+}
+
+priv fn sync_prog_emit(cb: (SyncProgressReport) -> (), mut st: SyncProgressState, force: bool) needs { std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    let due = force || t < st.last_emit || t - st.last_emit >= SYNC_PROGRESS_THROTTLE_NS
+    if due {
+        st.last_emit = t
+        cb(SyncProgressReport {
+            stage: st.stage,
+            done: st.done,
+            total: st.total,
+            bytes_done: st.bytes_done,
+            bytes_total: st.bytes_total,
+            current: st.current.clone(),
+            started_at: st.started_at,
+            stage_at: st.stage_at
+        })
+    }
+}
+
+priv fn sync_prog_phase(cb: (SyncProgressReport) -> (), mut st: SyncProgressState, stage: SyncStage) needs { std.sys.Clock } {
+    if st.stage == stage { return }
+    st.stage = stage
+    st.done = 0u64
+    st.total = 0u64
+    st.bytes_done = 0u64
+    st.bytes_total = 0u64
+    st.current = Option.None
+    st.stage_at = std.sys.Clock.now()
+    sync_prog_emit(cb, mut st, true)
+}
+
+priv fn sync_prog_total(cb: (SyncProgressReport) -> (), mut st: SyncProgressState, files: u64, bytes: u64) needs { std.sys.Clock } {
+    st.total = files
+    st.bytes_total = bytes
+    sync_prog_emit(cb, mut st, true)
+}
+
+priv fn sync_prog_bytes(cb: (SyncProgressReport) -> (), mut st: SyncProgressState, current: str, n: u64) needs { std.sys.Clock } {
+    st.bytes_done += n
+    st.current = Option.Some(current.clone())
+    sync_prog_emit(cb, mut st, false)
+}
+
+priv fn sync_prog_step(cb: (SyncProgressReport) -> (), mut st: SyncProgressState, current: str, n: u64) needs { std.sys.Clock } {
+    st.done += 1u64
+    st.bytes_done += n
+    st.current = Option.Some(current.clone())
+    sync_prog_emit(cb, mut st, false)
+}
+
+priv fn sync_prog_finish(cb: (SyncProgressReport) -> (), mut st: SyncProgressState) needs { std.sys.Clock } {
+    st.stage = SyncStage.Done
+    st.current = Option.None
+    sync_prog_emit(cb, mut st, true)
+}
+
+// ---------------------------------------------------------------------------
+// pairRenames — pair "X gone, Y new" back into moves before anything deletes
+// ---------------------------------------------------------------------------
+
+priv struct SyncTombPair {
+    pub path: str
+    pub at: u64
+}
+
+/// Kept tombstones: paths still absent on both sides, not too old, newest
+/// first, capped at `max`.
+priv fn sync_prune_tombstones(remembered: std.Map<str, SyncTombstone>, committed: std.Map<str, str>, at: u64, ttl: u64, max: u64) -> std.Map<str, SyncTombstone> {
+    let alive = Vec.new<SyncTombPair>()
+    let keys = std.Map.keys(remembered)
+    let i = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        if std.Map.contains_str(committed, k) { i += 1u64; continue }
+        match std.Map.lookup_str(remembered, k.clone()) {
+            Option.Some(t) => {
+                if t.at <= at && at - t.at <= ttl {
+                    alive.push(SyncTombPair { path: k, at: t.at })
+                }
+            }
+            Option.None => ()
+        }
+        i += 1u64
+    }
+    std.Vec.sort_by(mut alive, |a: SyncTombPair, b: SyncTombPair| -> std.Ordering {
+        if a.at != b.at { return if a.at > b.at { std.Ordering.Less } else { std.Ordering.Greater } }
+        return std.text.cmp(a.path, b.path)
+    })
+    let out = std.Map.new<str, SyncTombstone>()
+    let n = if alive.len() < max { alive.len() } else { max }
+    let j = 0u64
+    while j < n {
+        let pair = alive[j]
+        match std.Map.lookup_str(remembered, pair.path.clone()) {
+            Option.Some(t) => std.Map.put(mut out, pair.path.clone(), t),
+            Option.None => ()
+        }
+        j += 1u64
+    }
+    return out
+}
+
+/// Reads only the candidate notes; anything unreadable keeps the plain plan
+/// (delete + add). `prefetched` comes back carrying every remote text read
+/// here (the ops loop writes those pulls without re-fetching).
+priv fn sync_pair_renames(ops: Vec<SyncOp>, local: std.Map<str, SyncEntry>, remote_man: std.Map<str, SyncEntry>, base: std.Map<str, str>) -> (Vec<SyncOp>, std.Map<str, Vec<u8>>)
+needs { SyncFs, SyncRemote, SyncState }
+{
+    let cands = sync_rename_candidates(ops.view_of(), local, remote_man, base)
+    if cands.gone.len() == 0u64 || cands.added.len() == 0u64 {
+        return (ops.clone(), std.Map.new<str, Vec<u8>>())
+    }
+    let gone_text = std.Map.new<str, str>()
+    let added_text = std.Map.new<str, str>()
+    let from_remote = Vec.new<str>()
+    let prefetched = std.Map.new<str, Vec<u8>>()
+    let collected = try {
+        let gi = 0u64
+        while gi < cands.gone.len() {
+            let g = cands.gone[gi]
+            let gp = g.path.clone()
+            let h = match std.Map.lookup_str(base, gp.clone()) { Option.Some(v) => v, Option.None => "" }
+            let cached: Option<str> = Option.None
+            if h != "" { cached = SyncState.get_text(h)? }
+            match cached {
+                Option.Some(t) => std.Map.put(mut gone_text, gp, t),
+                Option.None => {
+                    // No cached base: compare against the copy that survived
+                    // (close enough to score).
+                    let side_remote = match g.side.clone() { SyncSide.Remote => true, SyncSide.Local => false }
+                    if side_remote && sync_rename_small(local, gp.clone()) {
+                        let d = SyncFs.read(gp)?
+                        std.Map.put(mut gone_text, gp, std.text.from_utf8_lossy(d.view_of()))
+                    } else if !side_remote && sync_rename_small(remote_man, gp.clone()) {
+                        from_remote.push(gp)
+                    }
+                }
+            }
+            gi += 1u64
+        }
+        let ai = 0u64
+        while ai < cands.added.len() {
+            let a = cands.added[ai]
+            let ap = a.path.clone()
+            let side_local = match a.side.clone() { SyncSide.Local => true, SyncSide.Remote => false }
+            if side_local && sync_rename_small(local, ap.clone()) {
+                let d = SyncFs.read(ap)?
+                std.Map.put(mut added_text, ap, std.text.from_utf8_lossy(d.view_of()))
+            } else if !side_local && sync_rename_small(remote_man, ap) {
+                from_remote.push(ap)
+            }
+            ai += 1u64
+        }
+        if from_remote.len() > 0u64 {
+            let _ = sync_fetch_all(from_remote.view_of(), remote_man, mut prefetched)?
+            let got_keys = std.Map.keys(prefetched)
+            let kki = 0u64
+            while kki < got_keys.len() {
+                let k = got_keys[kki].clone()
+                match std.Map.lookup_str(prefetched, k.clone()) {
+                    Option.Some(d) => {
+                        let gone_paths: Vec<str> = Vec.new<str>()
+                        let gpi = 0u64
+                        while gpi < cands.gone.len() { gone_paths.push(cands.gone[gpi].path.clone()); gpi += 1u64 }
+                        if sync_vec_has(gone_paths.view_of(), k.clone()) {
+                            std.Map.put(mut gone_text, k.clone(), std.text.from_utf8_lossy(d.view_of()))
+                        } else {
+                            std.Map.put(mut added_text, k, std.text.from_utf8_lossy(d.view_of()))
+                        }
+                    }
+                    Option.None => ()
+                }
+                kki += 1u64
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError => false
+    }
+    if !collected {
+        // Unreadable right now: fall back to the plain plan, as older builds did.
+        return (ops.clone(), std.Map.new<str, Vec<u8>>())
+    }
+    let pairs = sync_match_renames(cands.gone.view_of(), cands.added.view_of(), |p: str, w: SyncTextWhich| -> Option<str> {
+        if w == SyncTextWhich.Gone { return std.Map.lookup_str(gone_text, p) }
+        return std.Map.lookup_str(added_text, p)
+    })
+    return (sync_apply_renames(ops.view_of(), pairs.view_of(), local, remote_man, base), prefetched)
+}
+
+/// Batched `get` (size-bounded only — the oracle's fetchAll has no file cap),
+/// merged into `out`.
+/// A rename candidate only pairs when the note is small enough to read.
+priv fn sync_rename_small(m: std.Map<str, SyncEntry>, p: str) -> bool {
+    return match std.Map.lookup_str(m, p) { Option.Some(e) => e.size <= SYNC_RENAME_TEXT_MAX, Option.None => false }
+}
+
+/// Batched `get` (size-bounded only — the oracle's fetchAll has no file cap),
+/// merged into `out`.
+priv fn sync_fetch_all(paths: [str], sizes: std.Map<str, SyncEntry>, mut out: std.Map<str, Vec<u8>>) needs { SyncRemote } fails { std.sys.IoError } {
+    let batch = Vec.new<str>()
+    let bytes = 0u64
+    let i = 0u64
+    while i < paths.len() {
+        let s = sync_entry_size(sizes, paths[i].clone())
+        if batch.len() > 0u64 && bytes + s > SYNC_BATCH_BYTES {
+            let got = SyncRemote.get(batch.view_of())?
+            let gk = std.Map.keys(got)
+            let j = 0u64
+            while j < gk.len() {
+                let k = gk[j].clone()
+                match std.Map.lookup_str(got, k.clone()) {
+                    Option.Some(d) => std.Map.put(mut out, k, d),
+                    Option.None => ()
+                }
+                j += 1u64
+            }
+            batch.clear()
+            bytes = 0u64
+        }
+        batch.push(paths[i].clone())
+        bytes += s
+        i += 1u64
+    }
+    if batch.len() > 0u64 {
+        let got = SyncRemote.get(batch.view_of())?
+        let gk = std.Map.keys(got)
+        let j = 0u64
+        while j < gk.len() {
+            let k = gk[j].clone()
+            match std.Map.lookup_str(got, k.clone()) {
+                Option.Some(d) => std.Map.put(mut out, k, d),
+                Option.None => ()
+            }
+            j += 1u64
+        }
+    }
+    return ()
+}
+
+// ---------------------------------------------------------------------------
+// The session
+// ---------------------------------------------------------------------------
+
+pub fn sync_run(opts: SyncRunOpts, confirm: (SyncBigDelete) -> SyncGuardChoice, on_progress: (SyncProgressReport) -> (), cancelled: () -> bool) -> SyncReport
+needs { SyncFs, SyncRemote, SyncState, SyncPartial, std.sys.Clock } fails { SyncRunError, std.sys.IoError }
+{
+    let start = std.sys.Clock.now()
+    let st = SyncProgressState {
+        stage: SyncStage.Comparing,
+        done: 0u64,
+        total: 0u64,
+        bytes_done: 0u64,
+        bytes_total: 0u64,
+        current: Option.None,
+        started_at: start,
+        stage_at: start,
+        last_emit: 0u64
+    }
+    sync_prog_emit(on_progress, mut st, true)
+    let res = try {
+        let report = sync_run_inner(opts, confirm, on_progress, cancelled, mut st)?
+        report.ms = (std.sys.Clock.now() - start) / 1_000_000u64
+        sync_prog_finish(on_progress, mut st)
+        report
+    } catch {
+        e => {
+            sync_prog_finish(on_progress, mut st)
+            fail e
+        }
+    }
+    return res
+}
+
+priv fn sync_run_inner(opts: SyncRunOpts, confirm: (SyncBigDelete) -> SyncGuardChoice, on_progress: (SyncProgressReport) -> (), cancelled: () -> bool, mut st: SyncProgressState) -> SyncReport
+needs { SyncFs, SyncRemote, SyncState, SyncPartial, std.sys.Clock } fails { SyncRunError, std.sys.IoError }
+{
+    let report = SyncReport {
+        pulled: 0u64,
+        pushed: 0u64,
+        merged: 0u64,
+        conflicts: Vec.new<str>(),
+        deleted: 0u64,
+        moved: 0u64,
+        changed_local: Vec.new<str>(),
+        moved_local: Vec.new<SyncMove>(),
+        adopted: 0u64,
+        cleaned: 0u64,
+        skipped: 0u64,
+        deferred: 0u64,
+        resumed: 0u64,
+        ms: 0u64
+    }
+
+    // --- listing (the oracle's Promise.all; sequential here) ---------------
+    let local = SyncFs.list(opts.repair)?
+    let remote_man = SyncRemote.manifest()?
+    let saved_base = SyncState.load_base()?
+    let saved_tombstones = SyncState.load_tombstones()?
+
+    // --- case adoption: same file, different spelling (APFS vs Android) ---
+    let adoptions = sync_case_adoptions(local, remote_man)
+    let done_moves = Vec.new<SyncMove>()
+    let ai = 0u64
+    while ai < adoptions.len() {
+        let mv = adoptions[ai].clone()
+        let ok = SyncFs.r#move(mv.from.clone(), mv.to.clone()) catch { std.sys.IoError => false }
+        if ok {
+            done_moves.push(mv.clone())
+            report.moved_local.push(mv.clone())
+            report.changed_local.push(mv.from.clone())
+            report.changed_local.push(mv.to.clone())
+        }
+        ai += 1u64
+    }
+    if done_moves.len() > 0u64 {
+        local = sync_rename_entries(local, done_moves.view_of())
+        report.adopted += done_moves.len()
+    }
+    let base = sync_rebase_case(saved_base, remote_man)
+    // Repair: forget what we think was synced for anything one side lacks, so
+    // nothing is read as a deletion — missing files are copied, never deleted.
+    if opts.repair {
+        let nb = std.Map.new<str, str>()
+        let bk = std.Map.keys(base)
+        let bi = 0u64
+        while bi < bk.len() {
+            let k = bk[bi].clone()
+            if std.Map.contains_str(local, k.clone()) && std.Map.contains_str(remote_man, k) {
+                match std.Map.lookup_str(base, k.clone()) {
+                    Option.Some(h) => std.Map.put(mut nb, k, h),
+                    Option.None => ()
+                }
+            }
+            bi += 1u64
+        }
+        base = nb
+    }
+    // Expired tombstones are ignored, so an intentional restore sticks once
+    // the memory window is over; repair ignores tombstones entirely.
+    let now0 = std.sys.Clock.now()
+    let ttl = match opts.tombstone_ns { Option.Some(v) => v, Option.None => SYNC_TOMBSTONE_TTL_NS }
+    let tombstones = std.Map.new<str, SyncTombstone>()
+    if !opts.repair {
+        let tk = std.Map.keys(saved_tombstones)
+        let ti = 0u64
+        while ti < tk.len() {
+            let k = tk[ti].clone()
+            match std.Map.lookup_str(saved_tombstones, k.clone()) {
+                Option.Some(t) => {
+                    if t.at <= now0 && now0 - t.at <= ttl { std.Map.put(mut tombstones, k, t) }
+                }
+                Option.None => ()
+            }
+            ti += 1u64
+        }
+    }
+    // Redundant conflict copies identical to what's kept → trash, on both sides.
+    let redundant = sync_redundant_copies(local, opts.repair)
+    let ri = 0u64
+    while ri < redundant.len() {
+        let p = redundant[ri].clone()
+        let h = match std.Map.lookup_str(local, p.clone()) { Option.Some(e) => e.hash, Option.None => "" }
+        let ok = SyncFs.remove(p.clone()) catch { std.sys.IoError => false }
+        if ok {
+            let _ = std.Map.remove(mut local, p.clone())
+            // Make sure the plan reads it as a deletion (not a missing file to pull back).
+            match std.Map.lookup_str(remote_man, p.clone()) {
+                Option.Some(re) => {
+                    if re.hash == h { std.Map.put(mut base, p.clone(), h) }
+                }
+                Option.None => ()
+            }
+            report.cleaned += 1u64
+            report.changed_local.push(p)
+        }
+        ri += 1u64
+    }
+
+    // --- plan + rename pairing + the deletion guard -----------------------
+    let ops = sync_plan(local, remote_man, base, tombstones)
+    let paired = sync_pair_renames(ops, local, remote_man, base)
+    ops = paired.0
+    let prefetched = paired.1
+
+    let big = sync_big_deletion(ops.view_of(), base)
+    match move big {
+        Option.None => ()
+        Option.Some(d) => {
+            let choice = confirm(d)
+            match move choice {
+                SyncGuardChoice.Hold => fail SyncRunError.Held(d),
+                SyncGuardChoice.Keep => {
+                    // Undo the deletion: copy each file back from the side
+                    // that still has it.
+                    let oi = 0u64
+                    while oi < ops.len() {
+                        let kind = match move ops[oi].clone() {
+                            SyncOp.DeleteLocal { .. } => 0u64,
+                            SyncOp.DeleteRemote { .. } => 1u64,
+                            _ => 2u64
+                        }
+                        if kind == 0u64 {
+                            let path = match move ops[oi].clone() { SyncOp.DeleteLocal { path, .. } => path, _ => "" }
+                            let h = match std.Map.lookup_str(local, path.clone()) { Option.Some(e) => e.hash, Option.None => "" }
+                            let _ = std.Vec.set(mut ops, oi, SyncOp.Push { path, hash: h }) catch { std.NotFound => () }
+                        } else if kind == 1u64 {
+                            let path = match move ops[oi].clone() { SyncOp.DeleteRemote { path, .. } => path, _ => "" }
+                            let h = match std.Map.lookup_str(remote_man, path.clone()) { Option.Some(e) => e.hash, Option.None => "" }
+                            let _ = std.Vec.set(mut ops, oi, SyncOp.Pull { path, hash: h }) catch { std.NotFound => () }
+                        }
+                        oi += 1u64
+                    }
+                }
+                SyncGuardChoice.Apply => ()
+            }
+        }
+    }
+
+    // --- downloading ------------------------------------------------------
+    sync_prog_phase(on_progress, mut st, SyncStage.Downloading)
+    let local_now = sync_clone_map(local)
+    let bytes_of = std.Map.new<str, Vec<u8>>()
+    let fetched = sync_clone_map(prefetched)
+    let pull_set = Vec.new<str>()
+    let merge_from = Vec.new<str>()
+    let oi2 = 0u64
+    while oi2 < ops.len() {
+        let o = ops[oi2].clone()
+        match move o {
+            SyncOp.Pull { path, .. } => {
+                if !sync_vec_has(pull_set.view_of(), path.clone()) { pull_set.push(path) }
+            }
+            SyncOp.Merge { path, remote_from, .. } => {
+                let src = match move remote_from { Option.Some(p) => p, Option.None => path }
+                if !sync_vec_has(merge_from.view_of(), src.clone()) { merge_from.push(src) }
+            }
+            _ => ()
+        }
+        oi2 += 1u64
+    }
+    let written = Vec.new<str>()
+    let touched = Vec.new<str>()
+    let keep_base = Vec.new<str>()
+    let all_paths = Vec.new<str>()
+    let mi = 0u64
+    while mi < pull_set.len() {
+        let p = pull_set[mi].clone()
+        // The oracle filters the whole pull ∪ merge union: a prefetched path
+        // (rename pairing) is written by the ops loop, never re-fetched here.
+        if !sync_vec_has(all_paths.view_of(), p.clone()) && !std.Map.contains_str(prefetched, p) { all_paths.push(p) }
+        mi += 1u64
+    }
+    let mi2 = 0u64
+    while mi2 < merge_from.len() {
+        let p = merge_from[mi2].clone()
+        if !sync_vec_has(all_paths.view_of(), p.clone()) && !std.Map.contains_str(prefetched, p) { all_paths.push(p) }
+        mi2 += 1u64
+    }
+    let all = sync_transfer_order(all_paths.view_of(), remote_man)
+    let chunk_min = match opts.chunk_min { Option.Some(v) => v, Option.None => SYNC_CHUNK_MIN }
+    let chunk_size = match opts.chunk_size { Option.Some(v) => v, Option.None => SYNC_CHUNK_SIZE }
+    let to_fetch = Vec.new<str>()
+    let big_files = Vec.new<str>()
+    let fi = 0u64
+    while fi < all.len() {
+        let p = all[fi].clone()
+        if opts.remote_chunks && opts.fs_partial && sync_entry_size(remote_man, p) >= chunk_min { big_files.push(p) } else { to_fetch.push(p) }
+        fi += 1u64
+    }
+    let total_bytes = 0u64
+    let ti2 = 0u64
+    while ti2 < all.len() { total_bytes += sync_entry_size(remote_man, all[ti2].clone()); ti2 += 1u64 }
+    sync_prog_total(on_progress, mut st, all.len(), total_bytes)
+
+    // --- pull batches: notes first, hash-checked, written as they land -----
+    let pull_starts = sync_batch_path_starts(to_fetch.view_of(), remote_man)
+    let n_pull = if to_fetch.len() == 0u64 { 0u64 } else { pull_starts.len() + 1u64 }
+    let pull_failed = false
+    let pull_err: Option<std.sys.IoError> = Option.None
+    let bi = 0u64
+    while bi < n_pull {
+        if !pull_failed {
+            let lo = sync_batch_lo(pull_starts.view_of(), bi)
+            let hi = sync_batch_hi(pull_starts.view_of(), bi, to_fetch.len())
+            let batch = Vec.new<str>()
+            let j = lo
+            while j < hi { batch.push(to_fetch[j].clone()); j += 1u64 }
+            let got: (std.Map<str, Vec<u8>>, Option<std.sys.IoError>) = try {
+                (SyncRemote.get(batch.view_of())?, Option.None)
+            } catch {
+                e => (std.Map.new<str, Vec<u8>>(), Option.Some(e))
+            }
+            match move got.1 {
+                Option.Some(e) => {
+                    pull_failed = true
+                    match pull_err {
+                        Option.None => pull_err = Option.Some(e),
+                        Option.Some(_) => ()
+                    }
+                }
+                Option.None => {
+                    let got = got.0
+                    let ki = 0u64
+                    while ki < batch.len() {
+                        let p = batch[ki].clone()
+                        let size = sync_entry_size(remote_man, p.clone())
+                        sync_prog_step(on_progress, mut st, p.clone(), size)
+                        let want = match std.Map.lookup_str(remote_man, p.clone()) { Option.Some(e) => e.hash, Option.None => "" }
+                        // Missing (deleted since the manifest) or different
+                        // bytes (changed since, or damaged in transit): skip —
+                        // nothing half-right is ever written.
+                        let present = std.Map.contains_str(got, p.clone())
+                        let data = match std.Map.lookup_str(got, p.clone()) { Option.Some(d) => d, Option.None => Vec.new<u8>() }
+                        if !present || want == "" || sync_sha256_hex(data.view_of()) != want {
+                            report.skipped += 1u64
+                            ki += 1u64
+                            continue
+                        }
+                        // land(p, data)
+                        if sync_vec_has(merge_from.view_of(), p.clone()) { std.Map.put(mut fetched, p.clone(), data.clone()) }
+                        if sync_vec_has(pull_set.view_of(), p.clone()) {
+                            if sync_edited_since(p.clone(), local, touched.view_of(), opts.fs_stat) {
+                                report.deferred += 1u64
+                                keep_base.push(p.clone())
+                            } else {
+                                SyncFs.write(p.clone(), data.clone(), want)?
+                                touched.push(p.clone())
+                                written.push(p.clone())
+                                std.Map.put(mut local_now, p.clone(), SyncEntry { hash: want.clone(), size: data.len(), mtime: std.sys.Clock.now() })
+                                report.pulled += 1u64
+                                report.changed_local.push(p.clone())
+                                if sync_is_text(p) { std.Map.put(mut bytes_of, p, data) }
+                            }
+                        }
+                        ki += 1u64
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+
+    // --- big files: resumable byte ranges kept in the partial store --------
+    if !pull_failed {
+        let bfi = 0u64
+        while bfi < big_files.len() {
+            let p = big_files[bfi].clone()
+            bfi += 1u64
+            if cancelled() { fail SyncRunError.Cancelled }
+            let e = match std.Map.lookup_str(remote_man, p.clone()) { Option.Some(e) => e, Option.None => SyncEntry { hash: "", size: 0u64, mtime: 0u64 } }
+            if e.hash == "" { continue }
+            let have = try { SyncPartial.size(e.hash.clone())? } catch { std.sys.IoError => 0u64 }
+            if have > e.size {
+                let _ = SyncPartial.drop(e.hash.clone()) catch { std.sys.IoError => () }
+                have = 0u64
+            }
+            if have > 0u64 { report.resumed += 1u64 }
+            sync_prog_bytes(on_progress, mut st, p.clone(), have)
+            let stopped = false
+            while have < e.size && !stopped {
+                if cancelled() { fail SyncRunError.Cancelled }
+                let want_len = if e.size - have < chunk_size { e.size - have } else { chunk_size }
+                let c = SyncRemote.chunk(p.clone(), have, want_len)?
+                let cr: Option<Vec<u8>> = match move c {
+                    Option.None => Option.None,
+                    Option.Some(cr) => {
+                        if cr.size == e.size && cr.data.len() > 0u64 { Option.Some(cr.data) } else { Option.None }
+                    }
+                }
+                match move cr {
+                    Option.Some(d) => {
+                        SyncPartial.append(e.hash.clone(), d.clone())?
+                        have += d.len()
+                        sync_prog_bytes(on_progress, mut st, p.clone(), d.len())
+                    }
+                    Option.None => stopped = true
+                }
+            }
+            sync_prog_step(on_progress, mut st, p.clone(), 0u64)
+            let landed = false
+            if stopped {
+                let _ = SyncPartial.drop(e.hash.clone()) catch { std.sys.IoError => () }
+                report.skipped += 1u64
+                keep_base.push(p.clone()) // the Mac changed it: next run re-plans
+            } else {
+                let data = SyncPartial.read(e.hash.clone())?
+                if sync_sha256_hex(data.view_of()) != e.hash {
+                    let _ = SyncPartial.drop(e.hash.clone()) catch { std.sys.IoError => () }
+                    report.skipped += 1u64
+                    keep_base.push(p.clone())
+                } else {
+                    // land(p, data)
+                    if sync_vec_has(merge_from.view_of(), p.clone()) { std.Map.put(mut fetched, p.clone(), data.clone()) }
+                    if sync_vec_has(pull_set.view_of(), p.clone()) {
+                        if sync_edited_since(p.clone(), local, touched.view_of(), opts.fs_stat) {
+                            report.deferred += 1u64
+                            keep_base.push(p.clone())
+                        } else {
+                            SyncFs.write(p.clone(), data.clone(), e.hash.clone())?
+                            touched.push(p.clone())
+                            written.push(p.clone())
+                            std.Map.put(mut local_now, p.clone(), SyncEntry { hash: e.hash.clone(), size: data.len(), mtime: std.sys.Clock.now() })
+                            report.pulled += 1u64
+                            report.changed_local.push(p.clone())
+                            if sync_is_text(p) { std.Map.put(mut bytes_of, p, data) }
+                            landed = true
+                        }
+                    }
+                    let _ = SyncPartial.drop(e.hash) catch { std.sys.IoError => () }
+                }
+            }
+            let _ = landed
+        }
+    }
+
+    // --- checkpoint: what landed is agreed now, so an interrupted run
+    // doesn't redo it. Runs even when a batch failed — that interrupted run
+    // is exactly this case.
+    if written.len() > 0u64 {
+        let cp = sync_clone_map(base)
+        let wi = 0u64
+        while wi < written.len() {
+            let p = written[wi].clone()
+            let h = match std.Map.lookup_str(remote_man, p.clone()) { Option.Some(e) => e.hash, Option.None => "" }
+            if h == "" { wi += 1u64; continue }
+            if sync_is_text(p) {
+                let data = match std.Map.lookup_str(bytes_of, p.clone()) {
+                    Option.Some(d) => d,
+                    Option.None => match sync_read_opt(p.clone()) { Option.Some(d) => d, Option.None => Vec.new<u8>() }
+                }
+                let _ = try {
+                    if sync_sha256_hex(data.view_of()) == h {
+                        SyncState.put_text(h.clone(), std.text.from_utf8_lossy(data.view_of()))?
+                        std.Map.put(mut cp, p.clone(), h.clone())
+                        true
+                    } else { false }
+                } catch {
+                    std.sys.IoError => false
+                }
+            } else {
+                std.Map.put(mut cp, p, h)
+            }
+            wi += 1u64
+        }
+        let _ = SyncState.save_base(cp) catch { std.sys.IoError => () }
+    }
+    match pull_err {
+        Option.Some(e) => fail e,
+        Option.None => ()
+    }
+    if cancelled() { fail SyncRunError.Cancelled }
+
+    // --- applying ----------------------------------------------------------
+    sync_prog_phase(on_progress, mut st, SyncStage.Applying)
+    let moves = Vec.new<SyncMove>()
+    let writes = Vec.new<SyncWriteData>()
+    let deletes = Vec.new<str>()
+    let push_paths = Vec.new<str>()
+    let expected_remote = sync_clone_map(remote_man)
+
+    let opi = 0u64
+    while opi < ops.len() {
+        let o = ops[opi].clone()
+        match move o {
+            SyncOp.Pull { path, hash } => {
+                if !sync_vec_has(written.view_of(), path.clone()) {
+                    let data = match std.Map.lookup_str(prefetched, path.clone()) { Option.Some(d) => d, Option.None => Vec.new<u8>() }
+                    let present = std.Map.contains_str(prefetched, path.clone())
+                    if !present || sync_sha256_hex(data.view_of()) != hash {
+                        // vanished / changed remotely mid-sync; next run sorts it out
+                        keep_base.push(path)
+                    } else if sync_edited_since(path.clone(), local, touched.view_of(), opts.fs_stat) {
+                        report.deferred += 1u64
+                        keep_base.push(path)
+                    } else {
+                        SyncFs.write(path.clone(), data.clone(), hash.clone())?
+                        std.Map.put(mut local_now, path.clone(), SyncEntry { hash: hash.clone(), size: data.len(), mtime: std.sys.Clock.now() })
+                        report.pulled += 1u64
+                        report.changed_local.push(path.clone())
+                        if sync_is_text(path) { std.Map.put(mut bytes_of, path, data) }
+                    }
+                }
+            }
+            SyncOp.Push { path, .. } => push_paths.push(path),
+            SyncOp.DeleteLocal { path } => {
+                if sync_edited_since(path.clone(), local, touched.view_of(), opts.fs_stat) {
+                    report.deferred += 1u64
+                    keep_base.push(path) // edited here while we synced: the edit wins, next run pushes it
+                } else {
+                    let _ = SyncFs.remove(path.clone())?
+                    let _ = std.Map.remove(mut local_now, path.clone())
+                    report.deleted += 1u64
+                    report.changed_local.push(path)
+                }
+            }
+            SyncOp.DeleteRemote { path } => {
+                deletes.push(path)
+                report.deleted += 1u64
+            }
+            SyncOp.MoveLocal { from, to } => {
+                if sync_edited_since(from.clone(), local, touched.view_of(), opts.fs_stat) || sync_edited_since(to.clone(), local, touched.view_of(), opts.fs_stat) {
+                    report.deferred += 1u64
+                    keep_base.push(from.clone())
+                    report.deferred += 1u64
+                    keep_base.push(to)
+                } else {
+                    let _ = SyncFs.r#move(from.clone(), to.clone())?
+                    local_now = sync_rename_entries(local_now, [SyncMove { from: from.clone(), to: to.clone() }])
+                    report.moved += 1u64
+                    report.changed_local.push(from.clone())
+                    report.changed_local.push(to.clone())
+                    report.moved_local.push(SyncMove { from, to })
+                }
+            }
+            SyncOp.MoveRemote { from, to } => {
+                moves.push(SyncMove { from: from.clone(), to: to.clone() })
+                // The Mac applies moves before writes: a write to the new path
+                // replaces the moved file, so its `expect` is the moved
+                // content, not "no file there".
+                match std.Map.lookup_str(remote_man, from.clone()) {
+                    Option.Some(e) => {
+                        std.Map.put(mut expected_remote, to.clone(), e)
+                        let _ = std.Map.remove(mut expected_remote, from)
+                    }
+                    Option.None => ()
+                }
+                report.moved += 1u64
+            }
+            SyncOp.Merge { path, kind, local: lhash, remote: rhash, base: mbase, local_from, remote_from } => {
+                let src = match move remote_from { Option.Some(p) => p, Option.None => path.clone() }
+                let theirs = match std.Map.lookup_str(fetched, src.clone()) { Option.Some(d) => d, Option.None => Vec.new<u8>() }
+                let has_theirs = std.Map.contains_str(fetched, src.clone())
+                if !has_theirs {
+                    keep_base.push(path)
+                } else {
+                    let ours = SyncFs.read(path)?
+                    let lsrc = match move local_from { Option.Some(p) => p, Option.None => path.clone() }
+                    let local_time = match std.Map.lookup_str(local, lsrc.clone()) { Option.Some(e) => e.mtime, Option.None => 0u64 }
+                    let remote_time = match std.Map.lookup_str(remote_man, src.clone()) { Option.Some(e) => e.mtime, Option.None => 0u64 }
+                    // Filesystem mtimes are only a best-effort hint when a
+                    // conflict still needs a primary copy; text conflicts keep
+                    // both sides inline.
+                    let preferred = if local_time > 0u64 && remote_time > 0u64 && remote_time > local_time { SyncWriteSide.Remote } else { SyncWriteSide.Local }
+                    let is_bin = kind == SyncMergeKind.Binary
+                    let input = if is_bin || !sync_is_text(path) {
+                        SyncMergeInput { base: Option.None, local: "".clone(), remote: "".clone() }
+                    } else {
+                        let base_txt: Option<str> = match move mbase {
+                            Option.None => Option.None,
+                            Option.Some(h) => SyncState.get_text(h)?
+                        }
+                        SyncMergeInput {
+                            base: base_txt,
+                            local: std.text.from_utf8_lossy(ours.view_of()),
+                            remote: std.text.from_utf8_lossy(theirs.view_of())
+                        }
+                    }
+                    let conflict_at = if opts.now_ns != 0i64 { opts.now_ns } else { std.sys.Clock.now().to_i64() }
+                    let result = sync_resolve_merge(path.clone(), kind, input, opts.remote_name, conflict_at, preferred)
+                    if is_bin && result.len() > 1u64 {
+                        let loser_hash = match move result[1].from.clone() {
+                            Option.Some(side) => {
+                                match move side { SyncWriteSide.Local => lhash, SyncWriteSide.Remote => rhash }
+                            }
+                            Option.None => "".clone()
+                        }
+                        // Never mint a conflict copy the vault already holds (same bytes).
+                        if sync_copy_exists(path.clone(), loser_hash, [local.clone(), remote_man.clone()]) {
+                            let r1 = Vec.new<SyncWrite>()
+                            r1.push(result[0].clone())
+                            result = r1
+                        } else {
+                            // Different conflicts can happen in the same minute; never overwrite an earlier copy.
+                            let settled = false
+                            let n = 1u64
+                            while !settled {
+                                let candidate = sync_conflict_path(path.clone(), opts.remote_name, conflict_at, n)
+                                let e1 = std.Map.lookup_str(local, candidate.clone())
+                                let e2 = std.Map.lookup_str(remote_man, candidate.clone())
+                                let n1 = match move e1 { Option.Some(e) => e.hash, Option.None => "" }
+                                let n2 = match move e2 { Option.Some(e) => e.hash, Option.None => "" }
+                                if n1 == "" && n2 == "" {
+                                    let w1 = result[1]
+                                    let _ = std.Vec.set(mut result, 1, SyncWrite { path: candidate, text: w1.text.clone(), from: w1.from.clone(), conflict: w1.conflict }) catch { std.NotFound => () }
+                                    settled = true
+                                } else if (n1 == "" || n1 == loser_hash) && (n2 == "" || n2 == loser_hash) {
+                                    let r1 = Vec.new<SyncWrite>()
+                                    r1.push(result[0].clone())
+                                    result = r1
+                                    settled = true
+                                }
+                                n += 1u64
+                            }
+                        }
+                    }
+                    let rwi = 0u64
+                    while rwi < result.len() {
+                        let w = result[rwi]
+                        let wpath = w.path.clone()
+                        let wtext = w.text.clone()
+                        let wfrom = w.from.clone()
+                        let has_text = match move wtext.clone() { Option.Some(_) => true, Option.None => false }
+                        let from_remote = match move wfrom.clone() { Option.Some(s) => s == SyncWriteSide.Remote, Option.None => false }
+                        let data = match move wtext {
+                            Option.Some(t) => std.bytes.of_str(t),
+                            Option.None => {
+                                match move wfrom {
+                                    Option.Some(side) => {
+                                        match move side {
+                                            SyncWriteSide.Local => ours.clone(),
+                                            SyncWriteSide.Remote => theirs.clone()
+                                        }
+                                    }
+                                    Option.None => Vec.new<u8>()
+                                }
+                            }
+                        }
+                        let write_it = wpath != path || has_text || from_remote
+                        if write_it {
+                            let h = sync_sha256_hex(data.view_of())
+                            SyncFs.write(wpath.clone(), data.clone(), h)?
+                            touched.push(wpath.clone())
+                            std.Map.put(mut local_now, wpath.clone(), SyncEntry { hash: h, size: data.len(), mtime: std.sys.Clock.now() })
+                            report.changed_local.push(wpath.clone())
+                        }
+                        let wpath2 = wpath.clone()
+                        let wdata = data.clone()
+                        if sync_is_text(wpath) { std.Map.put(mut bytes_of, wpath, data) }
+                        writes.push(SyncWriteData { path: wpath2, data: wdata })
+                        rwi += 1u64
+                    }
+                    if result.len() > 1u64 {
+                        report.conflicts.push(result[1].path.clone())
+                    } else if result[0].conflict {
+                        report.conflicts.push(path)
+                    } else {
+                        report.merged += 1u64
+                    }
+                }
+            }
+        }
+        opi += 1u64
+    }
+
+    // --- pushing: read what we push, then send it in size-bounded batches --
+    let ppi = 0u64
+    while ppi < push_paths.len() {
+        let p = push_paths[ppi].clone()
+        let data = sync_read_opt(p.clone())
+        match move data {
+            Option.Some(d) => {
+                // Changed since we listed it? Send what's there now and record that hash.
+                let h = sync_sha256_hex(d.view_of())
+                let cur = match std.Map.lookup_str(local_now, p.clone()) { Option.Some(e) => e.hash, Option.None => "" }
+                if cur != h {
+                    std.Map.put(mut local_now, p.clone(), SyncEntry { hash: h, size: d.len(), mtime: std.sys.Clock.now() })
+                }
+                let wpath = p.clone()
+                let wdata = d.clone()
+                if sync_is_text(p) { std.Map.put(mut bytes_of, p, d.clone()) }
+                writes.push(SyncWriteData { path: wpath, data: wdata })
+                report.pushed += 1u64
+            }
+            Option.None => () // gone since the manifest; next run re-plans
+        }
+        ppi += 1u64
+    }
+
+    let remote_after = sync_clone_map(remote_man)
+    if moves.len() > 0u64 || writes.len() > 0u64 || deletes.len() > 0u64 {
+        sync_prog_phase(on_progress, mut st, SyncStage.Uploading)
+        let total_push = 0u64
+        let twi = 0u64
+        while twi < writes.len() { total_push += writes[twi].data.len(); twi += 1u64 }
+        sync_prog_total(on_progress, mut st, writes.len(), total_push)
+
+        // Big files: resumable chunked upload first (Mac feature `chunks`).
+        let small = Vec.new<SyncWriteData>()
+        let wsi = 0u64
+        while wsi < writes.len() {
+            let w = writes[wsi].clone()
+            if !opts.remote_chunks || w.data.len() < chunk_min {
+                small.push(w)
+                wsi += 1u64
+                continue
+            }
+            if cancelled() { fail SyncRunError.Cancelled }
+            let h = sync_seal_hash(w.path.clone(), w.data.view_of(), local_now)
+            let expect = sync_seal_expect(w.path.clone(), expected_remote)
+            let pstat = SyncRemote.put(SyncPutReq { path: w.path.clone(), hash: h.clone(), size: w.data.len(), offset: -1i64, data: Option.None, expect: expect.clone() })?
+            if pstat.have > 0u64 && !pstat.done { report.resumed += 1u64 }
+            sync_prog_bytes(on_progress, mut st, w.path.clone(), pstat.have)
+            while !pstat.done && !pstat.deferred {
+                if cancelled() { fail SyncRunError.Cancelled }
+                let from = pstat.have
+                let end = if w.data.len() < from + chunk_size { w.data.len() } else { from + chunk_size }
+                let part = w.data[from..end].to_vec()
+                pstat = SyncRemote.put(SyncPutReq { path: w.path.clone(), hash: h.clone(), size: w.data.len(), offset: from.to_i64(), data: Option.Some(part), expect: expect.clone() })?
+                let inc = if pstat.have > from { pstat.have - from } else { 0u64 }
+                sync_prog_bytes(on_progress, mut st, w.path.clone(), inc)
+            }
+            sync_prog_step(on_progress, mut st, w.path.clone(), 0u64)
+            if pstat.deferred { report.deferred += 1u64 }
+            wsi += 1u64
+        }
+
+        // Every write says what it is (hash, verified by the Mac) and what it
+        // replaces (expect: if the Mac's copy changed since we planned, it's
+        // left for next run).
+        let delete_expect = std.Map.new<str, str>()
+        let dsi = 0u64
+        while dsi < deletes.len() {
+            let d = deletes[dsi].clone()
+            match std.Map.lookup_str(expected_remote, d.clone()) {
+                Option.Some(e) => std.Map.put(mut delete_expect, d, e.hash),
+                Option.None => ()
+            }
+            dsi += 1u64
+        }
+
+        let small_starts = sync_batch_write_starts(small.view_of())
+        let n_batches = if small.len() == 0u64 { 1u64 } else { small_starts.len() + 1u64 }
+        if n_batches == 1u64 {
+            remote_after = sync_send_batch(small.view_of(), 0u64, small.len(), moves.view_of(), deletes.view_of(), local_now, expected_remote, delete_expect, on_progress, mut st, cancelled)?
+        } else {
+            remote_after = sync_send_batch(small.view_of(), 0u64, sync_batch_hi(small_starts.view_of(), 0u64, small.len()), moves.view_of(), Vec.new<str>().view_of(), local_now, expected_remote, delete_expect, on_progress, mut st, cancelled)?
+            let k = 1u64
+            while k + 1u64 < n_batches {
+                let _ = sync_send_batch(small.view_of(), sync_batch_lo(small_starts.view_of(), k), sync_batch_hi(small_starts.view_of(), k, small.len()), Vec.new<SyncMove>().view_of(), Vec.new<str>().view_of(), local_now, expected_remote, delete_expect, on_progress, mut st, cancelled)?
+                k += 1u64
+            }
+            remote_after = sync_send_batch(small.view_of(), sync_batch_lo(small_starts.view_of(), n_batches - 1u64), small.len(), Vec.new<SyncMove>().view_of(), deletes.view_of(), local_now, expected_remote, delete_expect, on_progress, mut st, cancelled)?
+        }
+    }
+
+    // --- what the Mac left alone (its copy changed while we ran): defer ----
+    let wai = 0u64
+    while wai < writes.len() {
+        let w = writes[wai]
+        let rh = match std.Map.lookup_str(remote_after, w.path.clone()) { Option.Some(e) => e.hash, Option.None => "" }
+        let lh = match std.Map.lookup_str(local_now, w.path.clone()) { Option.Some(e) => e.hash, Option.None => "" }
+        if rh != lh {
+            report.deferred += 1u64
+            keep_base.push(w.path.clone())
+        }
+        wai += 1u64
+    }
+    let dai = 0u64
+    while dai < deletes.len() {
+        let d = deletes[dai].clone()
+        if std.Map.contains_str(remote_after, d) {
+            report.deferred += 1u64
+            keep_base.push(d)
+        }
+        dai += 1u64
+    }
+    // Remember deletions that landed, so a stale copy on the other side can't
+    // resurrect them once the base entry is gone (trash restore, re-save, an
+    // offline device). A later edit has different content and still wins.
+    let remembered = sync_clone_map(saved_tombstones)
+    let rmi = 0u64
+    while rmi < deletes.len() {
+        let d = deletes[rmi].clone()
+        if !std.Map.contains_str(remote_after, d) {
+            let hmt: (str, u64) = match std.Map.lookup_str(remote_man, d.clone()) {
+                Option.Some(e) => (e.hash, e.mtime),
+                Option.None => (match std.Map.lookup_str(base, d.clone()) { Option.Some(bh) => bh, Option.None => "" }, 0u64)
+            }
+            let h = hmt.0
+            let mt = hmt.1
+            if h != "" { std.Map.put(mut remembered, d, SyncTombstone { hash: h, mtime: mt, at: std.sys.Clock.now() }) }
+        }
+        rmi += 1u64
+    }
+    // A move that didn't land leaves its source behind: keep the ancestor for both paths.
+    let mvi = 0u64
+    while mvi < moves.len() {
+        let m = moves[mvi]
+        if std.Map.contains_str(remote_after, m.from) {
+            report.deferred += 1u64
+            keep_base.push(m.from.clone())
+            report.deferred += 1u64
+            keep_base.push(m.to.clone())
+        }
+        mvi += 1u64
+    }
+
+    // --- case adoption (post-apply): follow the Mac's spelling now ---------
+    let adoptions2 = sync_case_adoptions(local_now, remote_after)
+    let done2 = Vec.new<SyncMove>()
+    let ai2 = 0u64
+    while ai2 < adoptions2.len() {
+        let mv = adoptions2[ai2].clone()
+        let ok = SyncFs.r#move(mv.from.clone(), mv.to.clone()) catch { std.sys.IoError => false }
+        if ok {
+            done2.push(mv.clone())
+            report.moved_local.push(mv.clone())
+            report.changed_local.push(mv.from.clone())
+            report.changed_local.push(mv.to.clone())
+        }
+        ai2 += 1u64
+    }
+    if done2.len() > 0u64 {
+        local_now = sync_rename_entries(local_now, done2.view_of())
+        report.adopted += done2.len()
+    }
+
+    // --- new base = every path both sides now hold identically -------------
+    let next = std.Map.new<str, str>()
+    let lnk = std.Map.keys(local_now)
+    let lni = 0u64
+    while lni < lnk.len() {
+        let p = lnk[lni].clone()
+        match std.Map.lookup_str(local_now, p.clone()) {
+            Option.Some(e) => {
+                let rh = match std.Map.lookup_str(remote_after, p.clone()) { Option.Some(re) => re.hash, Option.None => "" }
+                if rh == e.hash { std.Map.put(mut next, p, e.hash) }
+            }
+            Option.None => ()
+        }
+        lni += 1u64
+    }
+    // Cache base texts for notes so the next concurrent edit can three-way merge.
+    let keep = Vec.new<str>()
+    let to_cache = Vec.new<SyncPairStr>()
+    let nk = std.Map.keys(next)
+    let nki = 0u64
+    while nki < nk.len() {
+        let p = nk[nki].clone()
+        match std.Map.lookup_str(next, p.clone()) {
+            Option.Some(h) => {
+                if sync_is_text(p) {
+                    let cached = match std.Map.lookup_str(base, p.clone()) { Option.Some(bh) => bh == h, Option.None => false }
+                    if cached {
+                        cached = try { SyncState.has_text(h.clone())? } catch { std.sys.IoError => false }
+                    }
+                    if cached { keep.push(h) } else { to_cache.push(SyncPairStr { a: p, b: h }) }
+                }
+            }
+            Option.None => ()
+        }
+        nki += 1u64
+    }
+    let cache_failed = Vec.new<str>()
+    let tci = 0u64
+    while tci < to_cache.len() {
+        let pair = to_cache[tci]
+        let p = pair.a.clone()
+        let h = pair.b.clone()
+        let data = match std.Map.lookup_str(bytes_of, p.clone()) {
+            Option.Some(d) => d,
+            Option.None => match sync_read_opt(p.clone()) { Option.Some(d) => d, Option.None => Vec.new<u8>() }
+        }
+        let ok = false
+        if sync_sha256_hex(data.view_of()) == h {
+            let text = std.text.from_utf8_lossy(data.view_of())
+            ok = try {
+                SyncState.put_text(h.clone(), text)?
+                true
+            } catch {
+                std.sys.IoError => false
+            }
+            if ok { keep.push(h.clone()) }
+        }
+        if !ok { cache_failed.push(p) }
+        tci += 1u64
+    }
+    let committed = sync_clone_map(next)
+    let cfi = 0u64
+    while cfi < cache_failed.len() {
+        let p = cache_failed[cfi].clone()
+        let previous = match std.Map.lookup_str(base, p.clone()) { Option.Some(v) => v, Option.None => "" }
+        let next_h = match std.Map.lookup_str(next, p.clone()) { Option.Some(v) => v, Option.None => "" }
+        if previous != "" && previous != next_h {
+            keep.push(previous.clone())
+            std.Map.put(mut committed, p.clone(), previous)
+        } else {
+            let _ = std.Map.remove(mut committed, p)
+        }
+        cfi += 1u64
+    }
+    // Deferred / skipped paths keep their last agreed ancestor: without it the
+    // next run reads a file left on one side as new and copies it back (or
+    // merges blind).
+    let kbi = 0u64
+    while kbi < keep_base.len() {
+        let p = keep_base[kbi].clone()
+        let previous = match std.Map.lookup_str(base, p.clone()) { Option.Some(v) => v, Option.None => "" }
+        let cur = match std.Map.lookup_str(committed, p.clone()) { Option.Some(v) => v, Option.None => "" }
+        if previous != "" && cur == "" {
+            keep.push(previous.clone())
+            std.Map.put(mut committed, p.clone(), previous)
+        }
+        kbi += 1u64
+    }
+    SyncState.save_base(committed)?
+    // Tombstones: keep the ones whose path is still absent on both sides and
+    // isn't too old. A path that exists again is dropped: the deletion is over.
+    let at = std.sys.Clock.now()
+    let kept = sync_prune_tombstones(remembered, committed, at, ttl, SYNC_MAX_TOMBSTONES)
+    SyncState.save_tombstones(kept)?
+    SyncState.prune_texts(keep.view_of())?
+    return report
+}
+
+/// One apply batch: seal the writes in `[from, to)`, send them with the
+/// extra moves/deletes that ride this batch, step the progress, and come back
+/// with the remote's post-apply manifest.
+priv fn sync_send_batch(small: [SyncWriteData], from: u64, to: u64, extra_moves: [SyncMove], extra_deletes: [str],
+    local_now: std.Map<str, SyncEntry>, expected_remote: std.Map<str, SyncEntry>, delete_expect: std.Map<str, str>,
+    on_progress: (SyncProgressReport) -> (), mut st: SyncProgressState, cancelled: () -> bool) -> std.Map<str, SyncEntry>
+needs { SyncRemote, std.sys.Clock } fails { SyncRunError, std.sys.IoError }
+{
+    if cancelled() { fail SyncRunError.Cancelled }
+    let aws = Vec.new<SyncApplyWrite>()
+    let k = from
+    while k < to {
+        let w = small[k]
+        aws.push(SyncApplyWrite {
+            path: w.path.clone(),
+            data: w.data.clone(),
+            hash: sync_seal_hash(w.path.clone(), w.data.view_of(), local_now),
+            expect: sync_seal_expect(w.path.clone(), expected_remote)
+        })
+        k += 1u64
+    }
+    let m = SyncRemote.apply(extra_moves, aws.view_of(), extra_deletes, delete_expect)?
+    let k2 = from
+    while k2 < to {
+        let w = small[k2]
+        sync_prog_step(on_progress, mut st, w.path.clone(), w.data.len())
+        k2 += 1u64
+    }
+    return m
+}
+
+/// A (path, hash) pair — the base-text cache list.
+pub struct SyncPairStr {
+    pub a: str
+    pub b: str
+}
+
+/// Did this local file change since we listed it (an edit while the sync
+/// ran)? Then leave it alone.
+priv fn sync_edited_since(p: str, local: std.Map<str, SyncEntry>, touched: [str], fs_stat: bool) -> bool needs { SyncFs } {
+    if !fs_stat { return false }
+    if sync_vec_has(touched, p) { return false }
+    let st_res: Option<Option<SyncStat>> = try {
+        Option.Some(SyncFs.stat(p)?)
+    } catch {
+        std.sys.IoError => Option.None
+    }
+    match move st_res {
+        Option.None => false // stat failed: the oracle returns false
+        Option.Some(st) => {
+            match std.Map.lookup_str(local, p) {
+                Option.None => match move st { Option.Some(_) => true, Option.None => false },
+                Option.Some(was) => match move st {
+                    Option.None => true
+                    Option.Some(s) => s.size != was.size || s.mtime != was.mtime
+                }
+            }
+        }
+    }
+}
+
+/// The hash a sealed write carries: what we recorded for this path when the
+/// sizes agree, else a fresh sha256.
+priv fn sync_seal_hash(path: str, data: [u8], local_now: std.Map<str, SyncEntry>) -> str {
+    match std.Map.lookup_str(local_now, path) {
+        Option.Some(e) => {
+            if e.size == data.len() { e.hash } else { sync_sha256_hex(data) }
+        }
+        Option.None => sync_sha256_hex(data)
+    }
+}
+
+/// The hash the Mac had at this path when we planned (`None` = no file).
+priv fn sync_seal_expect(path: str, expected_remote: std.Map<str, SyncEntry>) -> Option<str> {
+    match std.Map.lookup_str(expected_remote, path) {
+        Option.Some(e) => Option.Some(e.hash),
+        Option.None => Option.None
+    }
+}
