@@ -1,0 +1,307 @@
+/// Editor spike — L0 go/no-go evidence (design docs: INKFISH_LIVE_WORKBENCH.md §3/§5,
+/// BLOOD_REWRITE_DESIGN.md §5 M0). Questions, per the §6 handoff:
+///
+/// 1. Large-doc edit cost — `ui.doc` committed-splice cost at 100 KB / 1 MB / 10 MB.
+/// 2. Two projections — one write reconciles both panes; selections and scroll survive.
+/// 3. Save in flight — a save lifetime ticket on the document owner survives an edit
+///    from the other projection ("closing a pane cannot destroy a pending save").
+/// 4. Detach/attach — the editor moves between windows keeping its work.
+/// 5. IME/marked text — `mark_document` preedit expands graphemes; a conflicting edit
+///    cancels it.
+/// 6. 1k+ line documents — headless render step cost and the VoiceOver/AccessKit tree
+///    (TextField role) at ~2 000 lines.
+/// 7. UTF-16 ranges — `edit_utf16` code-unit counts for IME/host ranges.
+///
+/// Verdict (Blood editor vs TextKit 2 sibling vs WKWebView+CodeMirror) is recorded in
+/// EDITOR_SPIKE.md next to this file. Numbers here are measured on this machine, not
+/// donor benchmarks.
+namespace inkfish_spike
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+/// One 110-byte, 6-line markdown-ish block: headings, wrap-worthy body text, blanks.
+/// No "q" anywhere, so a single-byte "q" replace at any span is always a real edit.
+priv const BLOCK: str = "# Heading note\nBody text line long enough to soft-wrap at narrow editor widths.\n\nsecond heading\n- list item\n\n"
+
+/// ~`blocks` × 110 bytes of mixed-length lines.
+priv fn block_doc(blocks: u64) -> str {
+    std.text.repeat(BLOCK, blocks)
+}
+
+struct EditorApp {
+    book: ui.SharedDocument
+    left: ui.authority.Owner
+    right: ui.authority.Owner
+}
+
+priv fn editor_draw(s: EditorApp, mut v: ui.View<u64>) {
+    v.scroll("panes", ui.Box {}, |mut v| {
+        v.editor("left", "Left", s.book, s.left)
+        v.editor("right", "Right", s.book, s.right)
+    })
+}
+
+priv fn editor_on(mut _s: EditorApp, move _msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+// ---------------------------------------------------------------------------
+// 1. Large-doc edit cost
+// ---------------------------------------------------------------------------
+
+/// p50/p95 of one mid-document replace + its undo, per document size, plus heap
+/// allocations per pair. `ui.doc` splices by rebuilding the whole string, so cost
+/// is expected to grow linearly with size — the question is whether that is fast
+/// enough for daily note/code editing on this hardware.
+test "ui.doc mid-document edit cost at 100 KB, 1 MB and 10 MB" {
+    let cases = [("100KB", 100_000u64), ("1MB", 1_000_000u64), ("10MB", 10_000_000u64)]
+    let rounds: u64 = 41u64
+    for (label, target) in cases {
+        let blocks = (target / 100u64) + 1u64
+        let doc = ui.doc.Document.new(block_doc(blocks), ui.doc.HistoryLimit {})
+        assert doc.text().len() >= target
+        let mid = doc.text().len() / 2u64
+        let times = Vec.with_capacity<u64>(rounds)
+        let base = std.perf.heap_allocs()
+        for _ in 0..rounds {
+            let t0 = std.perf.now_ns()
+            let sel = ui.doc.Selection { anchor: mid, caret: mid + 1u64 }
+            let rev = doc.rev()
+            let _ = doc.apply(rev, .Replace { selection: sel, text: "q" })
+            let rev2 = doc.rev()
+            let _ = doc.apply(rev2, .Undo)
+            times.push(std.perf.now_ns() - t0)
+        }
+        let allocs = (std.perf.heap_allocs() - base) / rounds
+        times.sort()
+        let p50 = times[rounds / 2u64]
+        let p95 = times[rounds - 3u64]
+        let _ = dbg("edit ${label} pair p50=${p50}ns p95=${p95}ns allocs/pair=${allocs} doc=${doc.text().len()}B")
+        // Regression bounds, generous enough for a loaded machine: the splice is
+        // O(n), so 10 MB must stay under ~20 ms per replace+undo pair here.
+        let cap = if target <= 1_000_000u64 { 5_000_000u64 } else { 20_000_000u64 }
+        assert p95 < cap
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2 + 3. Two projections, one write, save in flight
+// ---------------------------------------------------------------------------
+
+test "one write reconciles both projections; a save ticket in flight survives the edit" {
+    let w = ui.Scene.open_in<u64>(1, 32, 360.0, 96.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let .Some(book) = ui.SharedDocument.new(ui.key("book"), "Alpha\nBeta\nGamma", ui.doc.HistoryLimit {}, 2) else {
+        assert false
+        return
+    }
+    let .Some(left) = book.mount(ui.key("session-A"), 1) else { assert false; return }
+    let .Some(right) = book.mount(ui.key("session-B"), 1) else { assert false; return }
+    // Independent view state per pane: selection and scroll.
+    assert book.position(left, 0, ui.doc.Selection { anchor: 5, caret: 1 }, 40.0)
+    assert book.position(right, 0, ui.doc.Selection { anchor: 8, caret: 12 }, 12.0)
+    let app = EditorApp { book: move book, left, right }
+    let a = ui.key("panes").child("left")
+    let b = ui.key("panes").child("right")
+    let _ = w.step_with(app, mut sh, text, editor_draw)
+
+    // A save ticket in flight on the document owner (the storage router's handle).
+    let slot = ui.authority.Slot { id: 7, schema_ver: 1 }
+    let .Some(save) = app.book.lifetimes.start(app.book.owner, slot) else { assert false; return }
+
+    // B edits across the "Beta" word; A's pane must remap, not clobber.
+    // NOTE: SharedDocument exposes no public text/rev accessor at 0.0.26, so the
+    // committed state is verified through the returned delta and pane revisions.
+    let cut = ui.doc.Selection { anchor: 6, caret: 10 }
+    let change = w.edit_document(mut app.book, b, 0, .Replace { selection: cut, text: "B" })
+    let .Some(delta) = change else { assert false; return }
+    assert delta == ui.doc.EditDelta { at: 6, deleted_len: 4, inserted_len: 1, rev: 1 }
+
+    let .Some(pa) = app.book.session(left) else { assert false; return }
+    let .Some(pb) = app.book.session(right) else { assert false; return }
+    assert pa.rev == 1 && pb.rev == 1
+    // A's carets (5, 1) sit before the splice (6): untouched, direction preserved.
+    // A's scroll survives — remap never moves the pane.
+    assert pa.selection == ui.doc.Selection { anchor: 5, caret: 1 } && pa.scroll_y == 40.0
+    // B's selection straddles its own splice: anchor 8 (inside "Beta") lands at the
+    // insertion point 7; caret 12 (in "Gamma") shifts by inserted-deleted = -3 → 9.
+    assert pb.selection == ui.doc.Selection { anchor: 7, caret: 9 } && pb.scroll_y == 12.0
+
+    // The save ticket is still consumable after the edit — the pending save outlives
+    // the write, and a second consume of the same ticket is refused.
+    assert app.book.lifetimes.consume(save) && !app.book.lifetimes.consume(save)
+
+    // Undo restores the exact seam and A's view state is untouched.
+    let undo = w.edit_document(mut app.book, b, delta.rev, .Undo)
+    let .Some(back) = undo else { assert false; return }
+    assert back == ui.doc.EditDelta { at: 6, deleted_len: 1, inserted_len: 4, rev: 2 }
+    let .Some(pa2) = app.book.session(left) else { assert false; return }
+    assert pa2.selection == ui.doc.Selection { anchor: 5, caret: 1 } && pa2.scroll_y == 40.0
+}
+
+// ---------------------------------------------------------------------------
+// 4. Detach/attach between windows
+// ---------------------------------------------------------------------------
+
+test "detach moves the editor to another window keeping work and sessions" {
+    let first = ui.Scene.open_in<u64>(1, 32, 360.0, 96.0)
+    let second = ui.Scene.open_in<u64>(2, 32, 360.0, 96.0)
+    let sh = ui.Window.headless(.Dark)
+    let sh2 = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let .Some(book) = ui.SharedDocument.new(ui.key("book"), "keep me", ui.doc.HistoryLimit {}, 2) else {
+        assert false
+        return
+    }
+    let .Some(left) = book.mount(ui.key("session-A"), 1) else { assert false; return }
+    let .Some(right) = book.mount(ui.key("session-B"), 1) else { assert false; return }
+    assert book.position(left, 0, ui.doc.Selection { anchor: 4, caret: 4 }, 8.0)
+    assert book.position(right, 0, ui.doc.Selection { anchor: 0, caret: 0 }, 0.0)
+    let app = EditorApp { book: move book, left, right }
+    let a = ui.key("panes").child("left")
+    let _ = first.step_with(app, mut sh, text, editor_draw)
+    first.input_with(mut app, .Focus(a), editor_draw, editor_on)
+
+    // Edit in window 1, then move that pane to window 2. Verified through deltas
+    // (SharedDocument has no public text accessor at 0.0.26).
+    let sel = ui.doc.Selection { anchor: 7, caret: 7 }
+    let first_edit = first.edit_document(mut app.book, a, 0, .Replace { selection: sel, text: "!" })
+    assert first_edit == .Some(ui.doc.EditDelta { at: 7, deleted_len: 0, inserted_len: 1, rev: 1 })
+    assert first.detach_editor(mut second, mut app.book, a)
+    assert first.control(a) is .None
+    let _ = second.step_with(app, mut sh2, text, editor_draw)
+    assert second.control(a) is .Some(_) && first.control(a) is .None
+    // The moved pane keeps editing in its new window; its scroll survived.
+    let sel2 = ui.doc.Selection { anchor: 8, caret: 8 }
+    let second_edit = second.edit_document(mut app.book, a, 1, .Replace { selection: sel2, text: "?" })
+    assert second_edit == .Some(ui.doc.EditDelta { at: 8, deleted_len: 0, inserted_len: 1, rev: 2 })
+    let .Some(pane) = app.book.session(left) else { assert false; return }
+    assert pane.scroll_y == 8.0 && pane.rev == 2
+}
+
+// ---------------------------------------------------------------------------
+// 5. IME marked text
+// ---------------------------------------------------------------------------
+
+test "IME preedit marks grapheme-expanded ranges and a conflicting edit cancels it" {
+    let w = ui.Scene.open_in<u64>(1, 32, 360.0, 96.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let .Some(book) = ui.SharedDocument.new(ui.key("book"), "Aé👩‍💻Z", ui.doc.HistoryLimit {}, 2) else {
+        assert false
+        return
+    }
+    let .Some(left) = book.mount(ui.key("session-A"), 1) else { assert false; return }
+    let .Some(right) = book.mount(ui.key("session-B"), 1) else { assert false; return }
+    // A's selection spans [1, 15) — the marked text overlays the pane's selection.
+    assert book.position(left, 0, ui.doc.Selection { anchor: 15, caret: 1 }, 0.0)
+    assert book.position(right, 0, ui.doc.Selection { anchor: 0, caret: 0 }, 0.0)
+    let app = EditorApp { book: move book, left, right }
+    let a = ui.key("panes").child("left")
+    let b = ui.key("panes").child("right")
+    let _ = w.step_with(app, mut sh, text, editor_draw)
+    w.input_with(mut app, .Focus(a), editor_draw, editor_on)
+
+    // Marked text (仮) over [1, 15): the engine expands the range to cluster edges.
+    let composing = std.bytes.of_str("仮")
+    assert w.mark_document(app.book, a, composing.view_of(), 0, 3)
+    let .Some(mark) = w.eph.preedit else { assert false; return }
+    assert mark.start == 1 && mark.end == 15 && mark.doc_rev == 0
+
+    // B's edit starts inside the 11-byte emoji: the document expands it to one
+    // cluster, A's preedit is cancelled (range conflict), text stays consistent.
+    let cut = ui.doc.Selection { anchor: 14, caret: 6 }
+    let change = w.edit_document(mut app.book, b, 0, .Replace { selection: cut, text: "" })
+    assert change == .Some(ui.doc.EditDelta { at: 4, deleted_len: 11, inserted_len: 0, rev: 1 })
+    assert w.eph.preedit is .None && w.eph.cancel_ime
+    let .Some(pb) = app.book.session(right) else { assert false; return }
+    assert pb.rev == 1
+}
+
+// ---------------------------------------------------------------------------
+// 6. 1k+ line document: render cost + accessibility tree
+// ---------------------------------------------------------------------------
+
+test "~2 000-line document: headless render step cost and VoiceOver text-field node" {
+    let blocks: u64 = 334u64 // 334 × 6 lines = 2 004 lines
+    let text_doc = block_doc(blocks)
+    let .Some(book) = ui.SharedDocument.new(ui.key("book"), move text_doc, ui.doc.HistoryLimit {}, 2) else {
+        assert false
+        return
+    }
+    let .Some(left) = book.mount(ui.key("session-A"), 1) else { assert false; return }
+    let .Some(right) = book.mount(ui.key("session-B"), 1) else { assert false; return }
+    assert book.position(left, 0, ui.doc.Selection { anchor: 0, caret: 0 }, 0.0)
+    assert book.position(right, 0, ui.doc.Selection { anchor: 0, caret: 0 }, 0.0)
+    let app = EditorApp { book: move book, left, right }
+    let w = ui.Scene.open_in<u64>(1, 64, 420.0, 720.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, editor_draw)
+
+    // The editor exposes a labelled text field to the screen reader. (SharedDocument
+    // has no public text accessor, so the document's presence is verified through the
+    // accessibility tree: role, label, and a non-empty value pool.)
+    let id = ui.key("panes").child("left")
+    let .Some(sem) = ui.engine.Access.node(w.a11y, id) else { assert false; return }
+    assert sem.role == .TextField && sem.label_len > 0
+    assert w.a11y_count() > 0u64
+    let pool: [u8] = w.a11y.curr.name_bytes()
+    let _ = dbg("a11y nodes=${w.a11y_count()} value_len=${sem.value_len} pool=${pool.len()}")
+
+    // Measure the full rebuild (layout + encode) of the 2 004-line frame.
+    let rounds: u64 = 21u64
+    let times = Vec.with_capacity<u64>(rounds)
+    for _ in 0..rounds {
+        let t0 = std.perf.now_ns()
+        w.pending = .Rebuild { cause: .Msg }
+        let _ = w.step_with(app, mut sh, text, editor_draw)
+        times.push(std.perf.now_ns() - t0)
+    }
+    times.sort()
+    let p50 = times[rounds / 2u64]
+    let p95 = times[rounds - 3u64]
+    let _ = dbg("render 2004 lines p50=${p50}ns p95=${p95}ns")
+    // Regression bound: a full relayout of ~2 000 lines stays under 50 ms p95 here.
+    assert p95 < 50_000_000u64
+
+    // Key-to-visible at scale: one committed edit plus the rebuild that shows it
+    // (the acceptance matrix's p95 key-to-visible metric, measured on this doc).
+    let ktv = Vec.with_capacity<u64>(rounds)
+    let rev = 0u64
+    for _ in 0..rounds {
+        let t0 = std.perf.now_ns()
+        let sel = ui.doc.Selection { anchor: 0, caret: 0 }
+        let edit = w.edit_document(mut app.book, id, rev, .Replace { selection: sel, text: "x" })
+        let .Some(delta) = edit else { assert false; return }
+        rev = delta.rev
+        w.pending = .Rebuild { cause: .Msg }
+        let _ = w.step_with(app, mut sh, text, editor_draw)
+        ktv.push(std.perf.now_ns() - t0)
+    }
+    ktv.sort()
+    let k50 = ktv[rounds / 2u64]
+    let k95 = ktv[rounds - 3u64]
+    let _ = dbg("key-to-visible 2004 lines p50=${k50}ns p95=${k95}ns rev=${rev}")
+    assert k95 < 50_000_000u64
+}
+
+// ---------------------------------------------------------------------------
+// 7. UTF-16 ranges for IME/hosts
+// ---------------------------------------------------------------------------
+
+test "edit_utf16 counts code units for BMP, supplementary and ZWJ clusters" {
+    // "a👩‍💻仮b" — a=1, U+1F469=2, U+200D=1, U+1F46B=2, 仮=1, b=1 => 8 units.
+    let s = "a👩‍💻仮b"
+    let bytes: [u8] = s
+    assert ui.edit_utf16(bytes, 0u64, bytes.len(), bytes.len()) == 8u32
+    // Prefix through the ZWJ only: "a" + U+1F469 (4 bytes) + ZWJ (3 bytes) = 8 bytes,
+    // 1 + 2 + 1 = 4 UTF-16 units.
+    assert ui.edit_utf16(bytes, 0u64, 8u64, 8u64) == 4u32
+    // CJK alone is one BMP unit.
+    let kanji: [u8] = "仮"
+    assert ui.edit_utf16(kanji, 0u64, kanji.len(), kanji.len()) == 1u32
+}

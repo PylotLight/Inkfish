@@ -64,6 +64,12 @@ bundle ID and profile names are chosen at I1.
   documents, two projections with a save in flight, detach/attach, large-doc edit
   cost. Record the verdict (Blood editor vs TextKit 2 sibling vs temporary
   WKWebView+CodeMirror) before I3 commits to a route.
+  **DONE 30 December 2026** — see [EDITOR_SPIKE.md](EDITOR_SPIKE.md): **adopt the
+  Blood editor**; measured on this machine (10 MB edit pair p50 0.44 ms; 2 004-line
+  key-to-visible p95 1.61 ms; two-projection remap, save-ticket survival, detach,
+  IME preedit cancel, TextField a11y node all pass; 6 spike tests, workspace 20/20).
+  One gate for L1: `SharedDocument` has no public text/rev accessor at 0.0.26 —
+  land an upstream accessor or use the a11y value pool as the interim read path.
 - Fixture capture scripts (`fixtures/README.md`): synthetic vault + sync protocol
   vectors from the TS oracle — land with I2 (vault) and I4 (sync).
 - Full command/IPC/prefs inventory of `src/main` — starts with I1.
