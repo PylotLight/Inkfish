@@ -17,6 +17,8 @@ Planned sets:
   `android/test/sync-compat.test.ts`.
   **Landed at L4a**: `capture.ts` (bun, repo root) writes `vectors.json` +
   `vectors.blood.txt`; the codec tests embed the generated block.
+  **L4b adds** `capture_planner.ts` → `planner_vectors.json` +
+  `planner.blood.txt` (plan/diff3/note/paths/renames parity).
 - `editor/` — Markdown documents for the I0/I1 editor spike: IME/marked
   text, bidirectional text, 1k+ line notes, task boxes, fenced code.
 - `autosave/` — 400 ms debounce, flush-on-quit, conflict/diff3 cases.

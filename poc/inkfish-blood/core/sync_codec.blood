@@ -440,13 +440,9 @@ pub fn pair_uri_encode(p: SyncPair) -> str {
 }
 
 priv fn sync_substr(s: str, from: u64, to: u64) -> str {
-    let out = std.text.with_capacity(to - from)
-    let i = from
-    while i < to {
-        std.text.push_char(mut out, std.text.Char(std.text.byte(s, i).to_u32()))
-        i += 1u64
-    }
-    return out
+    // Byte range slice — NOT a push_char loop, which re-encodes every byte
+    // above 0x7F as its own codepoint (the Â· bug).
+    return s[from..to].clone()
 }
 
 pub fn pair_uri_decode(uri: str) -> Option<SyncPair> {

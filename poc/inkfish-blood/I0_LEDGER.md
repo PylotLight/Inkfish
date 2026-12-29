@@ -549,3 +549,99 @@ the codec L4b–L4f (planner, engine, wire, Mac/Android hosts) build on.
 - The codec has not run on a phone: vectors prove parity on macOS/arm64
   native and the NDK probe proves the Android target compiles, but the
   device/emulator run is L4f.
+
+## L4b — Planner port: plan/diff3/note/paths/renames (`inkfish_core`) — 30 December 2026
+
+Second L4 slice: the phone-owned planning half of the v1 protocol —
+`src/shared/sync/{plan,diff3,note,paths,renames}.ts` (+ the
+splitEntries/joinEntries half of `src/shared/daily.ts`) — ported to five Blood
+modules and pinned by a second oracle capture. Still no engine (runSync), no
+wire, no app UI: those are L4c/L4d/L4e.
+
+### What ships
+
+- `core/sync_diff3.blood` — LCS with prefix/suffix trim + flattened DP, edit
+  hunks, merge3 with overlap-cluster growth, conflict markers
+  (`<<<<<<< Inkfish alternative A/B`, variants ordered by text comparison),
+  mergeText with the ≤2048-token / ≤1 000 000-cell substitution-only retry at
+  whitespace-token granularity.
+- `core/sync_note.blood` — frontmatter split/join (raw lines kept), per-key
+  three-way merge with list three-way (base items survive only if BOTH sides
+  kept them; additions union sorted), mergeNote/mergeNoBase, daily
+  splitEntries/joinEntries + mergeDaily (union, dedup by collapsed-whitespace
+  key, timed entries time-sorted, base prevents resurrection), conflictPath
+  with the local-clock stamp and device sanitising.
+- `core/sync_plan.blood` — SyncEntry/SyncTombstone (@derive Json), SyncOp,
+  ignored/mergeKind, plan() with the tombstone re-delete/re-push rules and
+  detectMoves (delete+exact-add → move), neededFromRemote, resolveMerge
+  (text/daily/binary), and the canonical op/write SHOWS the parity vectors
+  compare against.
+- `core/sync_paths.blood` — fold (lowercase-only; NFC gap recorded),
+  caseAdoptions, renameEntries, rebaseCase, conflictOriginal (greedy-stem
+  backtracking parse), bumpOriginal, redundantCopies, copyExists.
+- `core/sync_renames.blood` — isNote, renameCandidates, front-id/title/
+  content-line extraction, fold-words, namedAfterTitle, renameScore (id
+  decides; else dice × 0.95 with the title-rename thresholds), matchRenames
+  (score desc, same-dir desc, equal matches stay unpaired), applyRenames
+  (move first, then pull/push/merge).
+- `fixtures/sync/capture_planner.ts` + `planner_vectors.json` +
+  `planner.blood.txt` — the second oracle capture; `core/sync_l4b_tests.blood`
+  embeds the generated block (15 new tests).
+
+### The exit gates — how each passes
+
+- **Old/new planner parity on the same fixtures**: every vector is captured
+  from the TS oracle and asserted through the canonical shows. Coverage:
+  10 mergeText (incl. marker symmetry under side reversal + the token retry),
+  4 mergeNote (frontmatter per key, list union, scalar conflict symmetry),
+  2 mergeDaily (time-sorted union; base anti-resurrection), 6 resolveMerge
+  (note/daily/binary × base present/missing), 6 plan (push/pull/both deletes/
+  edit-beats-delete/merge/move + 4 tombstone rules) + neededFromRemote,
+  4 conflictOriginal + 5 bumpOriginal + 2 caseAdoptions + 2 redundantCopies +
+  2 rebaseCase + 2 renameEntries + 3 copyExists, 9 renameScore, and the two
+  closure-driven checks vectors cannot carry: the equal-match tie and the
+  pure #72 pipeline (plan → renameCandidates → matchRenames → applyRenames →
+  `mvLocal|…;pull|…`).
+- **Gates:** `bash build.sh test` **118/118** (103 before), `check` ok,
+  `audit` ok, `build` ok.
+
+### Measurements (this machine, not donor numbers)
+
+- mergeText on a 1000-line note with two independent single-line edits:
+  **<1 ms**, clean (no markers) — the hunk reconciler keeps adjacent edits
+  independent exactly like the oracle.
+- sync_plan on 1000-path manifests (500 local edits, 300 remote edits, 50
+  remote additions, mixed deletions): **4 ms**, 700 ops.
+- Suite: 118/118 (executed 76, cached 42); audit ok; app build ok.
+
+### Design notes worth keeping
+
+- **The Â· bug — one root cause, three faces.** `push_char(Char(byte))`
+  re-encodes every byte ≥ 0x80 as its own codepoint, so the byte-at-a-time
+  `sync_substr` doubled UTF-8 (`·` → `Â·`). Fixed to a byte range slice
+  (`s[a..b].clone()`, the markdown.blood pattern); esc/tokens/paths all
+  inherit the fix. Rule recorded: never rebuild a str byte-wise through
+  push_char.
+- **" · " is 4 bytes** (space C2 B7 space): the first conflict-tail scanner
+  advanced 3 and missed every stamp by one byte.
+- **Frontmatter joins globally**: `keys.flatMap(raw).join('\n')` — the newline
+  goes between ALL lines, not per key (the first port joined within keys).
+- **Blood ownership conventions settled here:** `mut p: T` params hand over
+  (call site writes `mut`), plain params are views the caller keeps; a view
+  returned/escaped traps (view_escapes) — thread ownership through RETURNS
+  instead of in-place mutation when a value must escape; index reads of a
+  Vec/Map that feed an owned result need `.clone()` (moved_read_param /
+  view_escapes).
+- **detectMoves without element identity**: TS splices by reference; the port
+  finds elements by (op-kind, path) and re-finds after each splice, which
+  reproduces `indexOf` semantics exactly.
+- **Gaps recorded**: path sort order is UTF-8 byte order (TS sorts UTF-16
+  code units — identical for the vault's ASCII/BMP paths); foldPath is
+  lowercase-only (no NFC in std); rename fold treats non-ASCII \p{N} as
+  separators; safe_rel's 1024 cap counts bytes (L4a).
+
+### Not verified (carried forward)
+
+- All L1–L4a carries. Plus: the planner has not met the engine yet —
+  runSync's batching/guards/checkpoints (L4c), the wire (L4d) and the Mac
+  sync panel (L4e) still need to consume these ops on both platforms.

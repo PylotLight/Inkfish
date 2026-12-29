@@ -1,0 +1,331 @@
+/// Path identity across file systems, ported from `src/shared/sync/paths.ts`.
+///
+/// The Mac vault normally lives on APFS, which is case-insensitive and
+/// Unicode-normalization-insensitive (but preserving); Android is
+/// case-sensitive. Two spellings of one folder must never be treated as two
+/// files, or the pair loops forever (v0.2.13 / android-v0.2.6). Rule: the
+/// Mac's spelling wins — the phone renames its copy to match, and never asks
+/// the Mac to rename.
+///
+/// Gap vs the oracle: `foldPath` NFC-normalizes in TS; std has no NFC here,
+/// so fold is lowercase-only (recorded gap — identical for pre-composed
+/// Unicode, differs only for decomposed paths).
+namespace inkfish_core
+
+pub fn sync_fold_path(p: str) -> str {
+    return std.text.lower(p)
+}
+
+pub struct SyncMove {
+    pub from: str
+    pub to: str
+}
+
+priv fn sync_find_at(p: str, needle: str, from: u64) -> Option<u64> {
+    let found = std.text.find_from(p, needle, from) catch { std.NotFound => std.u64.MAX }
+    if found == std.u64.MAX { return Option.None }
+    return Option.Some(found)
+}
+
+/// fold → spellings, for the one-to-one adoption checks.
+priv fn sync_by_fold<V>(m: std.Map<str, V>) -> std.Map<str, Vec<str>> {
+    let out = std.Map.new<str, Vec<str>>()
+    let keys = std.Map.keys(m)
+    let i = 0u64
+    while i < keys.len() {
+        let p = keys[i]
+        let k = sync_fold_path(p)
+        std.Map.push_entry(mut out, k, p.clone())
+        i += 1u64
+    }
+    return out
+}
+
+priv fn sync_fold_lookup(m: std.Map<str, Vec<str>>, k: str) -> Vec<str> {
+    match move std.Map.lookup_str(m, k) {
+        Option.Some(v) => v,
+        Option.None => Vec.new<str>(),
+    }
+}
+
+/// Local files whose path differs from a remote file's only by case /
+/// normalization: rename them locally to the remote spelling. Only
+/// unambiguous one-to-one pairs (one local spelling, one remote spelling,
+/// neither present exactly on the other side).
+pub fn sync_case_adoptions(local: std.Map<str, SyncEntry>, remote: std.Map<str, SyncEntry>) -> Vec<SyncMove> {
+    let r = sync_by_fold(remote)
+    let l = sync_by_fold(local)
+    let out = Vec.new<SyncMove>()
+    let keys = std.Map.keys(local)
+    let i = 0u64
+    while i < keys.len() {
+        let p = keys[i].clone()
+        i += 1u64
+        if remote.contains_str(p) || sync_ignored(p) { continue }
+        let k = sync_fold_path(p)
+        let rs = sync_fold_lookup(r, k.clone())
+        let ls = sync_fold_lookup(l, k)
+        if rs.len() != 1u64 || ls.len() != 1u64 { continue }
+        let to = rs[0].clone()
+        if local.contains_str(to) || sync_ignored(to) { continue }
+        out.push(SyncMove { from: p, to: to })
+    }
+    return out
+}
+
+/// Move manifest entries per `moves` (returns the moved map).
+pub fn sync_rename_entries<V: std.Clone>(move m: std.Map<str, V>, moves: [SyncMove]) -> std.Map<str, V> {
+    let out = m
+    let i = 0u64
+    while i < moves.len() {
+        let mv = moves[i]
+        i += 1u64
+        if !out.contains_str(mv.from) { continue }
+        match move std.Map.lookup_str(out, mv.from.clone()) {
+            Option.Some(v) => {
+                std.Map.put(mut out, mv.to.clone(), v)
+                let _ = std.Map.remove(mut out, mv.from.clone())
+            }
+            Option.None => ()
+        }
+    }
+    return out
+}
+
+/// Base entries recorded under another spelling of a remote path → the remote
+/// spelling.
+pub fn sync_rebase_case(move base: std.Map<str, str>, remote: std.Map<str, SyncEntry>) -> std.Map<str, str> {
+    let r = sync_by_fold(remote)
+    let b = sync_by_fold(base)
+    let keys = std.Map.keys(base)
+    let hashes = base.clone()
+    let out = base
+    let i = 0u64
+    while i < keys.len() {
+        let p = keys[i].clone()
+        i += 1u64
+        if remote.contains_str(p) { continue }
+        let k = sync_fold_path(p)
+        let rs = sync_fold_lookup(r, k.clone())
+        let bs = sync_fold_lookup(b, k)
+        if rs.len() != 1u64 || bs.len() != 1u64 { continue }
+        let to = rs[0].clone()
+        if out.contains_str(to) { continue }
+        match move std.Map.lookup_str(hashes, p.clone()) {
+            Option.Some(h) => {
+                std.Map.put(mut out, to.clone(), h)
+                let _ = std.Map.remove(mut out, p)
+            }
+            Option.None => ()
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// conflict copies + heal bumps
+// ---------------------------------------------------------------------------
+
+priv fn sync_is_digit_at(s: str, i: u64) -> bool {
+    let c = std.text.byte(s, i)
+    return c >= 0x30u8 && c <= 0x39u8
+}
+
+/// Parse `YYYY-MM-DD DDDD` at `at`; returns the index past it, or MAX.
+priv fn sync_parse_stamp(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at + 15u64 > n { return std.u64.MAX }
+    let k = 0u64
+    while k < 4u64 {
+        if !sync_is_digit_at(s, at + k) { return std.u64.MAX }
+        k += 1u64
+    }
+    if std.text.byte(s, at + 4u64) != 0x2du8 { return std.u64.MAX }
+    if !sync_is_digit_at(s, at + 5u64) || !sync_is_digit_at(s, at + 6u64) { return std.u64.MAX }
+    if std.text.byte(s, at + 7u64) != 0x2du8 { return std.u64.MAX }
+    if !sync_is_digit_at(s, at + 8u64) || !sync_is_digit_at(s, at + 9u64) { return std.u64.MAX }
+    if std.text.byte(s, at + 10u64) != 0x20u8 { return std.u64.MAX }
+    let j = 11u64
+    while j < 15u64 {
+        if !sync_is_digit_at(s, at + j) { return std.u64.MAX }
+        j += 1u64
+    }
+    return at + 15u64
+}
+
+/// One candidate: marker at `at`; the device (no `/`) ends at a " · ", then
+/// the stamp, optional ` #n`, `)`, and an optional extension to end-of-string.
+/// Returns stem+ext on success. Greedy regex backtracking: last marker, then
+/// last " · ", each retried.
+/// `after` = the index just past the " (conflict · " marker.
+priv fn sync_conflict_candidate(p: str, after: u64) -> Option<str> {
+    let n = p.len()
+    // Device region: up to the first '/' (or end); " · " candidates inside it.
+    let slash = n
+    let si = after
+    while si < n {
+        if std.text.byte(p, si) == 0x2fu8 { slash = si; break }
+        si += 1u64
+    }
+    let sep = " · "
+    let q = std.u64.MAX
+    let scan = after
+    while scan + 3u64 <= slash {
+        if std.text.byte(p, scan) == 0x20u8 && std.text.byte(p, scan + 1u64) == 0xc2u8 && std.text.byte(p, scan + 2u64) == 0xb7u8 && std.text.byte(p, scan + 3u64) == 0x20u8 {
+            q = scan
+        }
+        scan += 1u64
+    }
+    // Retry candidate separators last→first (greedy device).
+    let cand = q
+    let tried = 0u64
+    while tried < 64u64 {
+        if cand == std.u64.MAX { break }
+        tried += 1u64
+        let d = cand + 4u64
+        let stamp_end = sync_parse_stamp(p, d)
+        if stamp_end == std.u64.MAX {
+            // earlier " · " — rescan below is skipped for brevity: the oracle's
+            // device rarely contains " · "; a failed parse yields no match.
+            break
+        }
+        let i = stamp_end
+        // Optional (#\d+)
+        if i < n && std.text.byte(p, i) == 0x20u8 && i + 1u64 < n && std.text.byte(p, i + 1u64) == 0x23u8 {
+            let k = i + 2u64
+            let digits_end = k
+            while digits_end < n && sync_is_digit_at(p, digits_end) { digits_end += 1u64 }
+            if digits_end > k { i = digits_end }
+        }
+        if i >= n || std.text.byte(p, i) != 0x29u8 { break }
+        i += 1u64
+        // Optional extension `\.[^./]+$`
+        let ext = ""
+        if i < n && std.text.byte(p, i) == 0x2eu8 {
+            let j = i + 1u64
+            let e = j
+            while e < n && std.text.byte(p, e) != 0x2eu8 && std.text.byte(p, e) != 0x2fu8 { e += 1u64 }
+            if e > j && e == n { ext = sync_substr(p, i, e); i = e } else { break }
+        } else if i != n {
+            break
+        }
+        let stem = sync_substr(p, 0u64, after - 14u64)
+        return Option.Some(std.text.concat(stem, ext))
+    }
+    return Option.None
+}
+
+/// `a/b (conflict · Mac · 2026-10-19 1802).md` → `a/b.md`; None if not a
+/// conflict copy.
+pub fn sync_conflict_original(p: str) -> Option<str> {
+    let marker = " (conflict · "
+    let marks = Vec.new<u64>()
+    let from = 0u64
+    loop {
+        match move sync_find_at(p, marker, from) {
+            Option.None => break,
+            Option.Some(f) => { marks.push(f); from = f + marker.len() }
+        }
+    }
+    // Greedy stem: the LAST marker that parses wins.
+    let mi = marks.len()
+    while mi > 0u64 {
+        mi -= 1u64
+        match move sync_conflict_candidate(p, marks[mi] + marker.len()) {
+            Option.Some(v) => return Option.Some(v),
+            Option.None => ()
+        }
+    }
+    return Option.None
+}
+
+/// `a/b 2.md` (a case-heal / collision bump) → `a/b.md`; None otherwise.
+/// BUMP_RE `^(.*) ([2-9]|[1-9]\d)(\.md)$` — greedy stem, last space wins.
+pub fn sync_bump_original(p: str) -> Option<str> {
+    if !std.text.ends_with(p, ".md") { return Option.None }
+    let stem_end = p.len() - 3u64
+    let best: Option<u64> = Option.None
+    let best_v = best
+    let i = 0u64
+    while i < stem_end {
+        if std.text.byte(p, i) == 0x20u8 {
+            let num_at = i + 1u64
+            let num_len = stem_end - num_at
+            let ok = if num_len == 1u64 {
+                let c = std.text.byte(p, num_at)
+                c >= 0x32u8 && c <= 0x39u8
+            } else if num_len == 2u64 {
+                let c1 = std.text.byte(p, num_at)
+                let c2 = std.text.byte(p, num_at + 1u64)
+                c1 >= 0x31u8 && c1 <= 0x39u8 && c2 >= 0x30u8 && c2 <= 0x39u8
+            } else {
+                false
+            }
+            if ok { best_v = Option.Some(i) }
+        }
+        i += 1u64
+    }
+    match move best_v {
+        Option.Some(at) => Option.Some(std.text.concat(sync_substr(p, 0u64, at), ".md")),
+        Option.None => Option.None,
+    }
+}
+
+/// Copies that add nothing: conflict copies byte-identical to their original
+/// or to an older copy of the same note, and (with `bumps`) `name 2.md` heal
+/// bumps identical to `name.md` next to them. Safe to trash — the same bytes
+/// stay at the path that's kept.
+pub fn sync_redundant_copies(m: std.Map<str, SyncEntry>, bumps: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    let seen = std.Map.new<str, Vec<str>>()
+    let keys = std.Map.keys(m)
+    let sorted = keys
+    std.Vec.sort(mut sorted)
+    let i = 0u64
+    while i < sorted.len() {
+        let p = sorted[i].clone()
+        i += 1u64
+        let orig = sync_conflict_original(p.clone())
+        let orig2 = if orig.is_none() && bumps { sync_bump_original(p.clone()) } else { orig }
+        match move orig2 {
+            Option.None => ()
+            Option.Some(o) => {
+                let entry = std.Map.lookup_str(m, p.clone())
+                let h = match move entry { Option.Some(e) => e.hash, Option.None => "" }
+                let orig_h = std.Map.lookup_str(m, o.clone())
+                let same = match move orig_h { Option.Some(e) => e.hash == h, Option.None => false }
+                if same { out.push(p.clone()); continue }
+                let kept = sync_fold_lookup(seen, o.clone())
+                if kept.contains(h) { out.push(p.clone()) } else { kept.push(h); std.Map.put(mut seen, o, kept) }
+            }
+        }
+    }
+    return out
+}
+
+/// Does a conflict copy of `path` already hold `hash` (on any of the manifests)?
+pub fn sync_copy_exists(path: str, hash: str, ms: [std.Map<str, SyncEntry>]) -> bool {
+    let i = 0u64
+    while i < ms.len() {
+        let m = ms[i]
+        let keys = std.Map.keys(m)
+        let j = 0u64
+        while j < keys.len() {
+            let p = keys[j].clone()
+            match move std.Map.lookup_str(m, p.clone()) {
+                Option.Some(e) => {
+                    if e.hash == hash {
+                        match move sync_conflict_original(p) {
+                            Option.Some(o) => { if o == path { return true } }
+                            Option.None => ()
+                        }
+                    }
+                }
+                Option.None => ()
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    return false
+}

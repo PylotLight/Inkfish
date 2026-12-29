@@ -1,0 +1,710 @@
+/// Note-aware merges, ported from `src/shared/sync/note.ts` (+ the
+/// `splitEntries`/`joinEntries` half of `src/shared/daily.ts`). Frontmatter
+/// merges per top-level key (raw lines kept, so neither app's YAML formatting
+/// is rewritten); bodies use diff3; day logs are a union of their daily
+/// bullets, including legacy timestamped entries.
+namespace inkfish_core
+
+// ---------------------------------------------------------------------------
+// Frontmatter
+// ---------------------------------------------------------------------------
+
+pub struct SyncFm {
+    /// Top-level keys in file order.
+    pub keys: Vec<str>
+    /// key → raw lines (the `key:` line plus any indented/list continuation).
+    pub raw: std.Map<str, Vec<str>>
+}
+
+pub struct SyncFmSplit {
+    pub fm: Option<SyncFm>
+    pub body: str
+}
+
+priv fn sync_is_fm_key_char(c: u8) -> bool {
+    return (c >= 0x41u8 && c <= 0x5au8) || (c >= 0x61u8 && c <= 0x7au8) || (c >= 0x30u8 && c <= 0x39u8) || c == 0x5fu8 || c == 0x2du8
+}
+
+priv fn sync_is_space_byte(c: u8) -> bool {
+    return c == 0x20u8 || c == 0x09u8 || c == 0x0au8 || c == 0x0du8
+}
+
+/// `^([A-Za-z0-9_-]+):` on an unindented line — the key, or None.
+priv fn sync_fm_key_of(line: str) -> Option<str> {
+    let n = line.len()
+    if n == 0u64 { return Option.None }
+    if !sync_is_fm_key_char(std.text.byte(line, 0u64)) { return Option.None }
+    let i = 0u64
+    while i < n && sync_is_fm_key_char(std.text.byte(line, i)) { i += 1u64 }
+    if i >= n || std.text.byte(line, i) != 0x3au8 { return Option.None }
+    return Option.Some(sync_substr(line, 0u64, i))
+}
+
+pub fn sync_split_frontmatter(move md: str) -> SyncFmSplit {
+    if !std.text.starts_with(md, "---\n") { return SyncFmSplit { fm: Option.None, body: md } }
+    let end = std.text.find_from(md, "\n---", 4u64) catch { std.NotFound => std.u64.MAX }
+    if end == std.u64.MAX { return SyncFmSplit { fm: Option.None, body: md } }
+    let block = sync_substr(md, 4u64, end)
+    let rest0 = sync_substr(md, end + 4u64, md.len())
+    let rest = if std.text.starts_with(rest0, "\n") { sync_substr(rest0, 1u64, rest0.len()) } else { rest0 }
+    let fm = SyncFm { keys: Vec.new<str>(), raw: std.Map.new<str, Vec<str>>() }
+    let fm2 = fm
+    let cur: Option<str> = Option.None
+    let lines = std.text.split(block, "\n")
+    let li = 0u64
+    while li < lines.len() {
+        let line = lines[li]
+        match move sync_fm_key_of(line) {
+            Option.Some(key) => {
+                fm2.keys.push(key.clone())
+                let one = Vec.new<str>()
+                one.push(line.clone())
+                std.Map.put(mut fm2.raw, key.clone(), one)
+                cur = Option.Some(key)
+            }
+            Option.None => {
+                let c = cur.clone()
+                match move c {
+                    Option.Some(key) => {
+                        std.Map.push_entry(mut fm2.raw, key, line.clone())
+                    }
+                    Option.None => ()
+                }
+            }
+        }
+        li += 1u64
+    }
+    return SyncFmSplit { fm: Option.Some(fm2), body: rest }
+}
+
+priv fn sync_raw_fm(fm: SyncFm) -> str {
+    let out = std.text.with_capacity(256u64)
+    let first = true
+    let i = 0u64
+    while i < fm.keys.len() {
+        let k = fm.keys[i]
+        let lines = match move std.Map.lookup_str(fm.raw, k) { Option.Some(v) => v, Option.None => Vec.new<str>() }
+        let j = 0u64
+        while j < lines.len() {
+            if !first { std.text.push(mut out, "\n") }
+            first = false
+            std.text.push(mut out, lines[j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    return out
+}
+
+priv fn sync_full_fm(move fm: Option<SyncFm>) -> str {
+    match move fm {
+        Option.None => "",
+        Option.Some(f) => {
+            let out = std.text.with_capacity(64u64)
+            std.text.push(mut out, "---\n")
+            std.text.push(mut out, sync_raw_fm(f))
+            std.text.push(mut out, "\n---\n")
+            return out
+        }
+    }
+}
+
+priv fn sync_join_frontmatter(move fm: Option<SyncFm>, move body: str) -> str {
+    match move fm {
+        Option.None => body,
+        Option.Some(f) => {
+            let out = std.text.with_capacity(64u64)
+            std.text.push(mut out, "---\n")
+            std.text.push(mut out, sync_raw_fm(f))
+            std.text.push(mut out, "\n---\n")
+            std.text.push(mut out, body)
+            return out
+        }
+    }
+}
+
+priv fn sync_rstrip(s: str) -> str {
+    let n = s.len()
+    let end = n
+    while end > 0u64 && sync_is_space_byte(std.text.byte(s, end - 1u64)) { end -= 1u64 }
+    return sync_substr(s, 0u64, end)
+}
+
+priv fn sync_map_lines(m: std.Map<str, Vec<str>>, k: str) -> Option<Vec<str>> {
+    return std.Map.lookup_str(m, k)
+}
+
+priv fn sync_value_or_empty(move lines: Option<Vec<str>>) -> str {
+    match move lines {
+        Option.None => "",
+        Option.Some(v) => sync_join_cloned(v.view_of(), "\n"),
+    }
+}
+
+/// `tags: [a, b]` inline, or a `key:` + `  - a` block list → the items.
+pub fn sync_list_items(lines: [str]) -> Option<Vec<str>> {
+    if lines.len() == 0u64 { return Option.None }
+    let head = lines[0]
+    // Inline form: ^[^:]+:\s*\[(.*)\]\s*$ — greedy up to the LAST ']' before
+    // trailing whitespace.
+    let colon = std.text.find(head, ":") catch { std.NotFound => std.u64.MAX }
+    if colon != std.u64.MAX && colon > 0u64 {
+        let i = colon + 1u64
+        while i < head.len() && sync_is_space_byte(std.text.byte(head, i)) { i += 1u64 }
+        if i < head.len() && std.text.byte(head, i) == 0x5bu8 {
+            let j = head.len()
+            while j > i && sync_is_space_byte(std.text.byte(head, j - 1u64)) { j -= 1u64 }
+            if j > i + 1u64 && std.text.byte(head, j - 1u64) == 0x5du8 {
+                let inner = sync_substr(head, i + 1u64, j - 1u64)
+                let items = Vec.new<str>()
+                let parts = std.text.split(inner, ",")
+                let p = 0u64
+                while p < parts.len() {
+                    let trimmed = std.text.trim(parts[p])
+                    if trimmed.len() > 0u64 { items.push(trimmed) }
+                    p += 1u64
+                }
+                return Option.Some(items)
+            }
+        }
+    }
+    // Block form: every line after the first is `^\s*-\s` or blank.
+    if lines.len() > 1u64 {
+        let k = 1u64
+        let all_ok = true
+        while k < lines.len() {
+            let l = lines[k]
+            if std.text.trim(l).len() > 0u64 {
+                let li2 = 0u64
+                while li2 < l.len() && (std.text.byte(l, li2) == 0x20u8 || std.text.byte(l, li2) == 0x09u8) { li2 += 1u64 }
+                if li2 + 1u64 >= l.len() || std.text.byte(l, li2) != 0x2du8 || !sync_is_space_byte(std.text.byte(l, li2 + 1u64)) {
+                    all_ok = false
+                }
+            }
+            k += 1u64
+        }
+        if all_ok {
+            let items = Vec.new<str>()
+            let m = 1u64
+            while m < lines.len() {
+                let l = lines[m]
+                if std.text.trim(l).len() > 0u64 {
+                    let li2 = 0u64
+                    while li2 < l.len() && (std.text.byte(l, li2) == 0x20u8 || std.text.byte(l, li2) == 0x09u8) { li2 += 1u64 }
+                    li2 += 1u64 // the '-'
+                    while li2 < l.len() && sync_is_space_byte(std.text.byte(l, li2)) { li2 += 1u64 }
+                    items.push(std.text.trim(sync_substr(l, li2, l.len())))
+                }
+                m += 1u64
+            }
+            return Option.Some(items)
+        }
+    }
+    return Option.None
+}
+
+// ---------------------------------------------------------------------------
+// mergeFm + mergeNote + mergeNoBase
+// ---------------------------------------------------------------------------
+
+pub struct SyncFmMerge {
+    pub fm: Option<SyncFm>
+    pub clean: bool
+    /// Set when one side removed the whole header: the complete merged block.
+    pub whole: Option<str>
+}
+
+pub struct SyncNoteMerge {
+    pub clean: bool
+    pub text: str
+}
+
+pub fn sync_merge_fm(move base: Option<SyncFm>, move ours: Option<SyncFm>, move theirs: Option<SyncFm>) -> SyncFmMerge {
+    if ours.is_none() && theirs.is_none() {
+        return SyncFmMerge { fm: Option.None, clean: true, whole: Option.None }
+    }
+    // Adding/removing the entire header on one side while the other edits it is
+    // a real conflict; merge the complete header block so both versions survive.
+    if ours.is_none() || theirs.is_none() {
+        let merged = sync_merge_text(sync_full_fm(base), sync_full_fm(ours), sync_full_fm(theirs))
+        return SyncFmMerge { fm: Option.None, clean: merged.clean, whole: Option.Some(merged.text) }
+    }
+    let o = match move ours { Option.Some(v) => v, Option.None => SyncFm { keys: Vec.new<str>(), raw: std.Map.new<str, Vec<str>>() } }
+    let t = match move theirs { Option.Some(v) => v, Option.None => SyncFm { keys: Vec.new<str>(), raw: std.Map.new<str, Vec<str>>() } }
+    let base_c = base.clone()
+    let base_keys_v = match move base_c { Option.Some(b) => b.keys, Option.None => Vec.new<str>() }
+    let base_raw = match move base { Option.Some(b) => b.raw, Option.None => std.Map.new<str, Vec<str>>() }
+
+    let keys = Vec.new<str>()
+    let bi = 0u64
+    while bi < base_keys_v.len() {
+        let k = base_keys_v[bi].clone()
+        if o.raw.contains_str(k) || t.raw.contains_str(k) { keys.push(k) }
+        bi += 1u64
+    }
+    // Additions: the union of both sides' keys not already kept, sorted.
+    let additions = Vec.new<str>()
+    let oi = 0u64
+    while oi < o.keys.len() {
+        let k = o.keys[oi]
+        if !keys.contains(k) { additions.push(k.clone()) }
+        oi += 1u64
+    }
+    let ti = 0u64
+    while ti < t.keys.len() {
+        let k = t.keys[ti]
+        if !keys.contains(k) { additions.push(k.clone()) }
+        ti += 1u64
+    }
+    std.Vec.sort(mut additions)
+    std.Vec.dedup(mut additions)
+    let ai = 0u64
+    while ai < additions.len() { keys.push(additions[ai].clone()); ai += 1u64 }
+
+    let out_raw = std.Map.new<str, Vec<str>>()
+    let out_raw_v = out_raw
+    let clean_v = true
+    let kept_keys = Vec.new<str>()
+    let ki = 0u64
+    while ki < keys.len() {
+        let k = keys[ki].clone()
+        let b = sync_map_lines(base_raw, k.clone())
+        let o_lines = sync_map_lines(o.raw, k.clone())
+        let t_lines = sync_map_lines(t.raw, k.clone())
+        let lines: Option<Vec<str>> = Option.None
+        if sync_value_or_empty(o_lines.clone()) == sync_value_or_empty(t_lines.clone()) {
+            lines = o_lines
+        } else if sync_value_or_empty(b.clone()) == sync_value_or_empty(o_lines.clone()) {
+            lines = t_lines
+        } else if sync_value_or_empty(b.clone()) == sync_value_or_empty(t_lines.clone()) {
+            lines = o_lines
+        } else {
+            let lo: Option<Vec<str>> = match move o_lines.clone() { Option.Some(v) => sync_list_items(v.view_of()), Option.None => Option.None }
+            let lt: Option<Vec<str>> = match move t_lines.clone() { Option.Some(v) => sync_list_items(v.view_of()), Option.None => Option.None }
+            if lo.is_some() && lt.is_some() {
+                let lo_v = match move lo { Option.Some(v) => v, Option.None => Vec.new<str>() }
+                let lt_v = match move lt { Option.Some(v) => v, Option.None => Vec.new<str>() }
+                let base_items = match move b {
+                    Option.Some(v) => {
+                        match move sync_list_items(v.view_of()) {
+                            Option.Some(items) => items,
+                            Option.None => Vec.new<str>()
+                        }
+                    }
+                    Option.None => Vec.new<str>()
+                }
+                // Three-way for lists: an item still in base survives only if BOTH
+                // sides kept it; new items union (sorted, deduped).
+                let kept = Vec.new<str>()
+                let bii = 0u64
+                while bii < base_items.len() {
+                    let item = base_items[bii].clone()
+                    if lo_v.contains(item) && lt_v.contains(item) { kept.push(item) }
+                    bii += 1u64
+                }
+                let adds = Vec.new<str>()
+                let li2 = 0u64
+                while li2 < lo_v.len() {
+                    if !base_items.contains(lo_v[li2]) { adds.push(lo_v[li2].clone()) }
+                    li2 += 1u64
+                }
+                let li3 = 0u64
+                while li3 < lt_v.len() {
+                    if !base_items.contains(lt_v[li3]) { adds.push(lt_v[li3].clone()) }
+                    li3 += 1u64
+                }
+                std.Vec.sort(mut adds)
+                std.Vec.dedup(mut adds)
+                let new_lines = Vec.new<str>()
+                new_lines.push(std.text.concat(k.clone(), ":"))
+                let pi = 0u64
+                while pi < kept.len() { new_lines.push(std.text.concat("  - ", kept[pi].clone())); pi += 1u64 }
+                let pa = 0u64
+                while pa < adds.len() { new_lines.push(std.text.concat("  - ", adds[pa].clone())); pa += 1u64 }
+                lines = Option.Some(new_lines)
+            } else {
+                let merged = sync_merge_text(sync_value_or_empty(b), sync_value_or_empty(o_lines), sync_value_or_empty(t_lines))
+                clean_v = clean_v && merged.clean
+                if merged.text.len() > 0u64 { lines = Option.Some(std.text.split(merged.text, "\n")) }
+            }
+        }
+        match move lines {
+            Option.Some(v) => {
+                kept_keys.push(k.clone())
+                std.Map.put(mut out_raw_v, k, v)
+            }
+            Option.None => ()
+        }
+        ki += 1u64
+    }
+    let fm: Option<SyncFm> = if kept_keys.len() > 0u64 {
+        Option.Some(SyncFm { keys: kept_keys, raw: out_raw_v })
+    } else {
+        Option.None
+    }
+    return SyncFmMerge { fm: fm, clean: clean_v, whole: Option.None }
+}
+
+pub fn sync_merge_note(move base: str, move ours: str, move theirs: str) -> SyncNoteMerge {
+    let b = sync_split_frontmatter(base)
+    let o = sync_split_frontmatter(ours)
+    let t = sync_split_frontmatter(theirs)
+    let fm = sync_merge_fm(b.fm, o.fm, t.fm)
+    let body = sync_merge_text(b.body, o.body, t.body)
+    let whole = fm.whole.clone()
+    let fm_field = fm.fm.clone()
+    let text = match move whole {
+        Option.Some(w) => {
+            let s = w
+            std.text.push(mut s, body.text)
+            s
+        }
+        Option.None => sync_join_frontmatter(fm_field, body.text)
+    }
+    return SyncNoteMerge { clean: fm.clean && body.clean, text: text }
+}
+
+priv fn sync_join3(prefix: [str], mid: [str], suffix: [str]) -> str {
+    let all = Vec.new<str>()
+    sync_push_view(mut all, prefix)
+    sync_push_view(mut all, mid)
+    sync_push_view(mut all, suffix)
+    return sync_join_cloned(all.view_of(), "\n")
+}
+
+/// Last-resort merge when the common ancestor text is gone: shared leading and
+/// trailing lines appear once; only the differing middle is preserved twice
+/// with markers. One-sided additions merge cleanly.
+pub fn sync_merge_no_base(ours: str, theirs: str) -> SyncNoteMerge {
+    if ours == theirs { return SyncNoteMerge { clean: true, text: ours.clone() } }
+    let a = std.text.split(ours, "\n")
+    let b = std.text.split(theirs, "\n")
+    let pre = 0u64
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] { pre += 1u64 }
+    let end_a = a.len()
+    let end_b = b.len()
+    while end_a > pre && end_b > pre && a[end_a - 1u64] == b[end_b - 1u64] {
+        end_a -= 1u64
+        end_b -= 1u64
+    }
+    let prefix = sync_slice_cloned(a, 0u64, pre)
+    let suffix = sync_slice_cloned(a, end_a, a.len())
+    let mid_a = sync_slice_cloned(a, pre, end_a)
+    let mid_b = sync_slice_cloned(b, pre, end_b)
+    if mid_a.len() == 0u64 { return SyncNoteMerge { clean: true, text: sync_join3(prefix.view_of(), mid_b.view_of(), suffix.view_of()) } }
+    if mid_b.len() == 0u64 { return SyncNoteMerge { clean: true, text: sync_join3(prefix.view_of(), mid_a.view_of(), suffix.view_of()) } }
+    let block = sync_conflict_block(mid_a.view_of(), mid_b.view_of())
+    return SyncNoteMerge { clean: false, text: sync_join3(prefix.view_of(), block.view_of(), suffix.view_of()) }
+}
+
+// ---------------------------------------------------------------------------
+// daily entries (daily.ts splitEntries/joinEntries) + mergeDaily
+// ---------------------------------------------------------------------------
+
+pub struct SyncEntryBlock {
+    /// "HH:MM" zero-padded to 5 chars, "" for untimed bullets.
+    pub time: str
+    pub text: str
+    pub bullet: bool
+}
+
+pub struct SyncEntries {
+    pub head: str
+    pub blocks: Vec<SyncEntryBlock>
+}
+
+priv fn sync_digit(c: u8) -> bool {
+    return c >= 0x30u8 && c <= 0x39u8
+}
+
+/// `^- H:MM(?=\s|$)` / `^## H:MM(?=\s|$)` — the timestamp, or None.
+/// (\d{1,2} is greedy with backtracking to one digit; the minutes are exactly
+/// two digits; whitespace or end must follow.)
+priv fn sync_entry_time(line: str, prefix_len: u64) -> Option<str> {
+    let n = line.len()
+    let i = prefix_len
+    if i >= n || !sync_digit(std.text.byte(line, i)) { return Option.None }
+    i += 1u64
+    if i < n && sync_digit(std.text.byte(line, i)) {
+        // Two digits: they must be followed by ':'
+        if i + 1u64 < n && std.text.byte(line, i + 1u64) == 0x3au8 { i += 1u64 }
+        else { return Option.None }
+    } else if i >= n || std.text.byte(line, i) != 0x3au8 {
+        // One digit: the next char must be ':'
+        return Option.None
+    }
+    if std.text.byte(line, i) != 0x3au8 { return Option.None }
+    i += 1u64
+    if i + 2u64 > n { return Option.None }
+    if !sync_digit(std.text.byte(line, i)) || !sync_digit(std.text.byte(line, i + 1u64)) { return Option.None }
+    i += 2u64
+    if i < n && !sync_is_space_byte(std.text.byte(line, i)) { return Option.None }
+    return Option.Some(sync_substr(line, prefix_len, i))
+}
+
+pub fn sync_split_entries(body: str) -> SyncEntries {
+    let lines = std.text.split(body, "\n")
+    let head_lines = Vec.new<str>()
+    let b_times = Vec.new<Option<str>>()
+    let b_lines = Vec.new<Vec<str>>()
+    let b_bullet = Vec.new<bool>()
+    let li = 0u64
+    while li < lines.len() {
+        let line = lines[li]
+        let entry: Option<str> = if std.text.starts_with(line, "- ") { sync_entry_time(line, 2u64) } else { Option.None }
+        let legacy: Option<str> = if std.text.starts_with(line, "## ") { sync_entry_time(line, 3u64) } else { Option.None }
+        let is_entry = entry.is_some() || legacy.is_some()
+        let plain = !is_entry && std.text.starts_with(line, "- ")
+        if is_entry || plain {
+            let timed = if entry.is_some() { entry.clone() } else { legacy }
+            let one = Vec.new<str>()
+            one.push(line.clone())
+            b_times.push(timed)
+            b_lines.push(one)
+            b_bullet.push(entry.is_some() || plain)
+        } else if b_lines.len() > 0u64 {
+            let last = b_lines.len() - 1u64
+            let last_lines = b_lines[last].clone()
+            last_lines.push(line.clone())
+            b_lines[last] = last_lines
+        } else {
+            head_lines.push(line.clone())
+        }
+        li += 1u64
+    }
+    let out_blocks = Vec.new<SyncEntryBlock>()
+    let bi = 0u64
+    while bi < b_lines.len() {
+        let timed = b_times[bi].clone()
+        let time = match move timed {
+            Option.Some(v) => { if v.len() < 5u64 { std.text.concat("0", v) } else { v } }
+            Option.None => ""
+        }
+        out_blocks.push(SyncEntryBlock { time: time, text: sync_rstrip(sync_join_cloned(b_lines[bi].view_of(), "\n")), bullet: b_bullet[bi] })
+        bi += 1u64
+    }
+    return SyncEntries { head: sync_join_cloned(head_lines.view_of(), "\n"), blocks: out_blocks }
+}
+
+/// Bullets after bullets stay one tight list; legacy sections get blank lines.
+pub fn sync_join_entries(blocks: [SyncEntryBlock]) -> str {
+    let out = std.text.with_capacity(256u64)
+    let i = 0u64
+    while i < blocks.len() {
+        if i > 0u64 {
+            let tight = blocks[i - 1u64].bullet && blocks[i].bullet
+            std.text.push(mut out, if tight { "\n" } else { "\n\n" })
+        }
+        std.text.push(mut out, blocks[i].text)
+        i += 1u64
+    }
+    return out
+}
+
+/// joinEntries over the merge-time blocks (same separator rule).
+priv fn sync_join_all(blocks: [SyncAllBlock]) -> str {
+    let out = std.text.with_capacity(256u64)
+    let i = 0u64
+    while i < blocks.len() {
+        if i > 0u64 {
+            let tight = blocks[i - 1u64].bullet && blocks[i].bullet
+            std.text.push(mut out, if tight { "\n" } else { "\n\n" })
+        }
+        std.text.push(mut out, blocks[i].text)
+        i += 1u64
+    }
+    return out
+}
+
+/// Day log: union of plain/timestamped bullets and legacy `## HH:MM` sections,
+/// deduped; timestamped entries sort by time, untimed bullets keep side/order
+/// after them. With a base, entries removed (or edited away) on one side are
+/// not resurrected by the other side's unchanged copy.
+pub struct SyncDailyParsed {
+    pub fm: Option<SyncFm>
+    pub head: str
+    pub blocks: Vec<SyncEntryBlock>
+}
+
+priv fn sync_parse_daily(move md: str) -> SyncDailyParsed {
+    let s = sync_split_frontmatter(md)
+    let e = sync_split_entries(s.body)
+    return SyncDailyParsed { fm: s.fm, head: sync_rstrip(e.head), blocks: e.blocks }
+}
+
+priv fn sync_collapse_ws(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        if sync_is_space_byte(std.text.byte(s, i)) {
+            while i < n && sync_is_space_byte(std.text.byte(s, i)) { i += 1u64 }
+            std.text.push(mut out, " ")
+        } else {
+            let j = i
+            while j < n && !sync_is_space_byte(std.text.byte(s, j)) { j += 1u64 }
+            std.text.push(mut out, sync_substr(s, i, j))
+            i = j
+        }
+    }
+    return std.text.trim(out)
+}
+
+priv fn sync_daily_key(text: str) -> str {
+    return std.text.trim(sync_collapse_ws(text))
+}
+
+priv fn sync_block_keys(blocks: [SyncEntryBlock]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < blocks.len() { out.push(sync_daily_key(blocks[i].text)); i += 1u64 }
+    return out
+}
+
+pub struct SyncAllBlock {
+    pub time: str
+    pub text: str
+    pub bullet: bool
+    pub i: u64
+}
+
+priv fn sync_daily_add(mut all: Vec<SyncAllBlock>, mut seen: Vec<str>, blocks: [SyncEntryBlock]) {
+    let i = 0u64
+    while i < blocks.len() {
+        let blk = blocks[i]
+        let k = sync_daily_key(blk.text)
+        if !seen.contains(k) {
+            seen.push(k)
+            all.push(SyncAllBlock { time: blk.time.clone(), text: blk.text.clone(), bullet: blk.bullet, i: all.len() })
+        }
+        i += 1u64
+    }
+}
+
+pub fn sync_merge_daily(move ours: str, move theirs: str, move base: Option<str>) -> str {
+    let o = sync_parse_daily(ours)
+    let t = sync_parse_daily(theirs)
+    let has_base = base.is_some()
+    let b_opt: Option<SyncDailyParsed> = match move base { Option.Some(v) => Option.Some(sync_parse_daily(v)), Option.None => Option.None }
+    let o_keys = sync_block_keys(o.blocks.view_of())
+    let t_keys = sync_block_keys(t.blocks.view_of())
+    let b_keys: Vec<str> = match move b_opt.clone() { Option.Some(bb) => sync_block_keys(bb.blocks.view_of()), Option.None => Vec.new<str>() }
+    let b_blocks: Vec<SyncEntryBlock> = match move b_opt { Option.Some(bb) => bb.blocks, Option.None => Vec.new<SyncEntryBlock>() }
+
+    let seen = Vec.new<str>()
+    let all = Vec.new<SyncAllBlock>()
+    if has_base {
+        // Base entries both sides still hold survive once; one side dropping an
+        // entry means it was deleted or edited there, so the old text must not
+        // come back.
+        let kept = Vec.new<SyncEntryBlock>()
+        let i = 0u64
+        while i < b_blocks.len() {
+            let blk = b_blocks[i]
+            let k = sync_daily_key(blk.text)
+            if o_keys.contains(k) && t_keys.contains(k) { kept.push(blk.clone()) }
+            i += 1u64
+        }
+        sync_daily_add(mut all, mut seen, kept.view_of())
+        let o_new = Vec.new<SyncEntryBlock>()
+        let j = 0u64
+        while j < o.blocks.len() {
+            let blk = o.blocks[j]
+            if !b_keys.contains(sync_daily_key(blk.text)) { o_new.push(blk.clone()) }
+            j += 1u64
+        }
+        sync_daily_add(mut all, mut seen, o_new.view_of())
+        let t_new = Vec.new<SyncEntryBlock>()
+        let k2 = 0u64
+        while k2 < t.blocks.len() {
+            let blk = t.blocks[k2]
+            if !b_keys.contains(sync_daily_key(blk.text)) { t_new.push(blk.clone()) }
+            k2 += 1u64
+        }
+        sync_daily_add(mut all, mut seen, t_new.view_of())
+    } else {
+        sync_daily_add(mut all, mut seen, o.blocks.view_of())
+        sync_daily_add(mut all, mut seen, t.blocks.view_of())
+    }
+    // Stable sort: timestamped entries by time, then untimed bullets in
+    // side/order sequence. The index tiebreak makes the order total, so the
+    // sort's stability does not matter.
+    std.Vec.sort_by(mut all, |x: SyncAllBlock, y: SyncAllBlock| -> std.Ordering {
+        let xt = x.time.len() > 0u64
+        let yt = y.time.len() > 0u64
+        if xt && yt {
+            let c = sync_compare_text(x.time, y.time)
+            if c < 0i32 { return std.Ordering.Less }
+            if c > 0i32 { return std.Ordering.Greater }
+        } else if xt { return std.Ordering.Less }
+        else if yt { return std.Ordering.Greater }
+        if x.i < y.i { return std.Ordering.Less }
+        if x.i > y.i { return std.Ordering.Greater }
+        return std.Ordering.Equal
+    })
+    let head = if o.head.len() > 0u64 { o.head.clone() } else { t.head.clone() }
+    let entries = sync_join_all(all.view_of())
+    let body = if head.len() > 0u64 && entries.len() > 0u64 {
+        std.text.concat(std.text.concat(std.text.concat(head, "\n\n"), entries), "\n")
+    } else if head.len() > 0u64 {
+        std.text.concat(head, "\n")
+    } else if entries.len() > 0u64 {
+        std.text.concat(entries, "\n")
+    } else {
+        ""
+    }
+    let fm = if o.fm.is_some() { o.fm } else { t.fm }
+    return sync_join_frontmatter(fm, body)
+}
+
+// ---------------------------------------------------------------------------
+// conflict paths (note.ts conflictPath / numberedConflictPath)
+// ---------------------------------------------------------------------------
+
+priv fn sync_last_index_of(s: str, c: u8) -> u64 {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if std.text.byte(s, i) == c { return i }
+    }
+    return std.u64.MAX
+}
+
+priv fn sync_pad2(x: u64) -> str {
+    if x < 10u64 { return std.text.concat("0", "${x}") }
+    return "${x}"
+}
+
+/// `Pixel 8` sanitized for a file name: `\/:*?"<>|` dropped, trimmed, with the
+/// oracle's fallback.
+priv fn sync_safe_device(device: str) -> str {
+    let out = std.text.with_capacity(device.len())
+    let n = device.len()
+    let i = 0u64
+    while i < n {
+        let c = std.text.byte(device, i)
+        let drop = c == 0x5cu8 || c == 0x2fu8 || c == 0x3au8 || c == 0x2au8 || c == 0x3fu8 || c == 0x22u8 || c == 0x3cu8 || c == 0x3eu8 || c == 0x7cu8
+        if !drop { std.text.push(mut out, sync_substr(device, i, i + 1u64)) }
+        i += 1u64
+    }
+    let trimmed = std.text.trim(out)
+    if trimmed.len() == 0u64 { return "other device" }
+    return trimmed
+}
+
+/// `work/Idea.md` → `work/Idea (conflict · Pixel 8 · 2026-10-08 0904).md`
+/// (local wall clock; `instance > 1` appends ` #n`).
+pub fn sync_conflict_path(path: str, device: str, at_ns: i64, instance: u64) -> str needs { std.sys.Clock } {
+    let dot = sync_last_index_of(path, 0x2eu8)
+    let slash = sync_last_index_of(path, 0x2fu8)
+    let has_ext = dot != std.u64.MAX && dot > slash
+    let stem = if has_ext { sync_substr(path, 0u64, dot) } else { path.clone() }
+    let ext = if has_ext { sync_substr(path, dot, path.len()) } else { "" }
+    let dt = std.time.local(std.time.Timestamp { ns: at_ns }) catch {
+        std.sys.IoError => std.time.DateTime { date: std.time.Date { year: 1970i32, month: 1u8, day: 1u8 }, time: std.time.TimeOfDay { hour: 0u8, minute: 0u8, second: 0u8, nano: 0u32 } }
+    }
+    let stamp = std.text.concat("${dt.date.year}-", std.text.concat(sync_pad2(dt.date.month.to_u64()), std.text.concat("-", std.text.concat(sync_pad2(dt.date.day.to_u64()), std.text.concat(" ", std.text.concat(sync_pad2(dt.time.hour.to_u64()), sync_pad2(dt.time.minute.to_u64())))))))
+    let safe = sync_safe_device(device)
+    let suffix = if instance > 1u64 { std.text.concat(" #", "${instance}") } else { "" }
+    return std.text.concat(stem, std.text.concat(" (conflict · ", std.text.concat(safe, std.text.concat(" · ", std.text.concat(stamp, std.text.concat(suffix, std.text.concat(")", ext)))))))
+}

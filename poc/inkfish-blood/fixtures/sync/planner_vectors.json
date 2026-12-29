@@ -1,0 +1,879 @@
+{
+  "mergeText": [
+    {
+      "base": "a\nb\nc\nd\ne",
+      "ours": "A\nb\nc\nd\ne",
+      "theirs": "a\nb\nc\nd\nE",
+      "clean": true,
+      "text": "A\nb\nc\nd\nE",
+      "conflicts": 0
+    },
+    {
+      "base": "x\ny\n",
+      "ours": "X\ny\n",
+      "theirs": "x\nY\n",
+      "clean": true,
+      "text": "X\nY\n",
+      "conflicts": 0
+    },
+    {
+      "base": "Send it to Alice before Friday.\n",
+      "ours": "Send it to Alex before Friday.\n",
+      "theirs": "Send it to Alice before Monday.\n",
+      "clean": true,
+      "text": "Send it to Alex before Monday.\n",
+      "conflicts": 0
+    },
+    {
+      "base": "a\nb\nc\nd\ne",
+      "ours": "a\nB\nc\nd\ne",
+      "theirs": "a\nB\nc\nd\ne",
+      "clean": true,
+      "text": "a\nB\nc\nd\ne",
+      "conflicts": 0
+    },
+    {
+      "base": "a\nb\nc\nd\ne",
+      "ours": "a\nX\nc\nd\ne",
+      "theirs": "a\nY\nc\nd\ne",
+      "clean": false,
+      "text": "a\n<<<<<<< Inkfish alternative A\nX\n=======\nY\n>>>>>>> Inkfish alternative B\nc\nd\ne",
+      "conflicts": 1
+    },
+    {
+      "base": "x\ny\nz\n",
+      "ours": "x\ny\nz\nq\n",
+      "theirs": "x\ny\nz\nr\n",
+      "clean": true,
+      "text": "x\ny\nz\nq\nr\n",
+      "conflicts": 0
+    },
+    {
+      "base": "a\nb\nc\nd\ne\nours",
+      "ours": "a\nb\nc\nd\ne\nours\nours2",
+      "theirs": "a\nb\nc\nd\ne\nours",
+      "clean": true,
+      "text": "a\nb\nc\nd\ne\nours\nours2",
+      "conflicts": 0
+    },
+    {
+      "base": "a\nb",
+      "ours": "a\nours\nb",
+      "theirs": "a\nours\nb",
+      "clean": true,
+      "text": "a\nours\nb",
+      "conflicts": 0
+    },
+    {
+      "base": "a\nb\nc\nd\ne",
+      "ours": "a\nc\nd\ne",
+      "theirs": "a\nb\nc\nd\nE",
+      "clean": true,
+      "text": "a\nc\nd\nE",
+      "conflicts": 0
+    },
+    {
+      "base": "prefix\nctx1\nbase\nctx2\nend\nctx3\n",
+      "ours": "PREFIX\nctx1\nz local\nctx2\nend\nctx3\n",
+      "theirs": "prefix\nctx1\na remote\nctx2\nEND\nctx3\n",
+      "clean": false,
+      "text": "PREFIX\nctx1\n<<<<<<< Inkfish alternative A\na remote\n=======\nz local\n>>>>>>> Inkfish alternative B\nctx2\nEND\nctx3\n",
+      "conflicts": 1
+    }
+  ],
+  "mergeNote": [
+    {
+      "base": "---\nid: n1\nstatus: ready\ntags:\n  - a\n---\n# T\n\none\nmid\ntwo\n",
+      "ours": "---\nid: n1\nstatus: ready\ntags:\n  - a\n  - b\n---\n# T\n\nONE\nmid\ntwo\n",
+      "theirs": "---\nid: n1\nstatus: archived\ntags:\n  - a\n  - c\n---\n# T\n\none\nmid\nTWO\n",
+      "clean": true,
+      "text": "---\nid: n1\nstatus: archived\ntags:\n  - a\n  - b\n  - c\n---\n# T\n\nONE\nmid\nTWO\n",
+      "sym": true,
+      "contains": [],
+      "not_contains": [],
+      "exact": true
+    },
+    {
+      "base": "---\nid: n1\nstatus: ready\n---\nbody\n",
+      "ours": "---\nid: n1\nstatus: open\n---\nbody\n",
+      "theirs": "---\nid: n1\nstatus: archived\n---\nbody\n",
+      "clean": false,
+      "text": "---\nid: n1\n<<<<<<< Inkfish alternative A\nstatus: archived\n=======\nstatus: open\n>>>>>>> Inkfish alternative B\n---\nbody\n",
+      "sym": true,
+      "contains": [
+        "<<<<<<< Inkfish alternative A\nstatus: archived\n=======\nstatus: open\n"
+      ],
+      "not_contains": [],
+      "exact": false
+    },
+    {
+      "base": "x\ny\n",
+      "ours": "X\ny\n",
+      "theirs": "x\nY\n",
+      "clean": true,
+      "text": "X\nY\n",
+      "sym": true,
+      "contains": [],
+      "not_contains": [],
+      "exact": true
+    },
+    {
+      "base": "---\nid: n1\nstatus: ready\ntags:\n  - a\n  - b\n---\nbody\n",
+      "ours": "---\nid: n1\nstatus: ready\ntags:\n  - a\n  - b\n---\nbody\n",
+      "theirs": "---\nid: n1\nstatus: ready\ntags:\n  - a\n---\nbody\n",
+      "clean": true,
+      "text": "---\nid: n1\nstatus: ready\ntags:\n  - a\n---\nbody\n",
+      "sym": true,
+      "contains": [],
+      "not_contains": [],
+      "exact": true
+    }
+  ],
+  "mergeDaily": [
+    {
+      "ours": "---\nkind: daily\n---\n# 2026-10-08\n\n## 09:10\n\ncoffee\n\n## 13:00\n\nlunch\n",
+      "theirs": "---\nkind: daily\n---\n# 2026-10-08\n\n## 09:10\n\ncoffee\n\n## 11:30\n\nstandup\n",
+      "hasBase": false,
+      "base": "",
+      "text": "---\nkind: daily\n---\n# 2026-10-08\n\n## 09:10\n\ncoffee\n\n## 11:30\n\nstandup\n\n## 13:00\n\nlunch\n",
+      "contains": [],
+      "not_contains": []
+    },
+    {
+      "ours": "# 2026-10-08\n\n- oat milk\n- eggs\n",
+      "theirs": "# 2026-10-08\n\n- milk\n- eggs\n",
+      "hasBase": true,
+      "base": "# 2026-10-08\n\n- milk\n- eggs\n",
+      "text": "# 2026-10-08\n\n- eggs\n- oat milk\n",
+      "contains": [
+        "- oat milk",
+        "- eggs"
+      ],
+      "not_contains": [
+        "- milk\n"
+      ]
+    }
+  ],
+  "resolve": [
+    {
+      "path": "a.md",
+      "kind": "note",
+      "hasBase": false,
+      "baseText": "",
+      "local": "# Groceries\n\n- milk\n- eggs\n",
+      "remote": "# Untitled\n\n- milk\n- eggs\n",
+      "device": "Mac",
+      "atMs": 1791381720000,
+      "preferred": "local",
+      "want": "W|a.md|<<<<<<< Inkfish alternative A\\n# Groceries\\n=======\\n# Untitled\\n>>>>>>> Inkfish alternative B\\n\\n- milk\\n- eggs\\n|-|1"
+    },
+    {
+      "path": "a.md",
+      "kind": "note",
+      "hasBase": false,
+      "baseText": "",
+      "local": "a\nb\n",
+      "remote": "a\nb\nc\n",
+      "device": "Mac",
+      "atMs": 1791381720000,
+      "preferred": "local",
+      "want": "W|a.md|a\\nb\\nc\\n|-|0"
+    },
+    {
+      "path": "assets/x.png",
+      "kind": "binary",
+      "hasBase": false,
+      "baseText": "",
+      "local": "",
+      "remote": "",
+      "device": "Mac",
+      "atMs": 1791381720000,
+      "preferred": "local",
+      "want": "W|assets/x.png|-|local|0;W|assets/x (conflict · Mac · 2026-10-08 0102).png|-|remote|0"
+    },
+    {
+      "path": "a.md",
+      "kind": "note",
+      "hasBase": true,
+      "baseText": "# T\n\nbefore\n",
+      "local": "# T\n\nphone edit\n",
+      "remote": "# T\n\nMac edit\n",
+      "device": "Mac",
+      "atMs": 1791381720000,
+      "preferred": "remote",
+      "want": "W|a.md|# T\\n\\n<<<<<<< Inkfish alternative A\\nMac edit\\n=======\\nphone edit\\n>>>>>>> Inkfish alternative B\\n|-|1"
+    },
+    {
+      "path": "a.md",
+      "kind": "note",
+      "hasBase": false,
+      "baseText": "",
+      "local": "Call Alice on Tuesday.\n",
+      "remote": "Email Alice on Tuesday.\n",
+      "device": "Mac",
+      "atMs": 1791381720000,
+      "preferred": "local",
+      "want": "W|a.md|<<<<<<< Inkfish alternative A\\nCall Alice on Tuesday.\\n=======\\nEmail Alice on Tuesday.\\n>>>>>>> Inkfish alternative B\\n|-|1"
+    },
+    {
+      "path": "daily/2026-10-08.md",
+      "kind": "daily",
+      "hasBase": false,
+      "baseText": "",
+      "local": "---\nkind: daily\n---\n# 2026-10-08\n\n- a\n",
+      "remote": "---\nkind: daily\n---\n# 2026-10-08\n\n- b\n",
+      "device": "Mac",
+      "atMs": 1791381720000,
+      "preferred": "local",
+      "want": "W|daily/2026-10-08.md|---\\nkind: daily\\n---\\n# 2026-10-08\\n\\n- a\\n- b\\n|-|0"
+    }
+  ],
+  "plan": [
+    {
+      "name": "pull push deletes edit-beats-delete merge move",
+      "base": {
+        "a.md": "A",
+        "b.md": "B",
+        "c.md": "C",
+        "d.md": "D",
+        "e.md": "E",
+        "f.md": "F",
+        "old.md": "M"
+      },
+      "local": {
+        "a.md": {
+          "hash": "A2",
+          "size": 1,
+          "mtime": 0
+        },
+        "b.md": {
+          "hash": "B",
+          "size": 1,
+          "mtime": 0
+        },
+        "d.md": {
+          "hash": "D",
+          "size": 1,
+          "mtime": 0
+        },
+        "e.md": {
+          "hash": "E3",
+          "size": 1,
+          "mtime": 0
+        },
+        "f.md": {
+          "hash": "F4",
+          "size": 1,
+          "mtime": 0
+        },
+        "old.md": {
+          "hash": "M",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "remote": {
+        "a.md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        },
+        "b.md": {
+          "hash": "B2",
+          "size": 1,
+          "mtime": 0
+        },
+        "c.md": {
+          "hash": "C",
+          "size": 1,
+          "mtime": 0
+        },
+        "e.md": {
+          "hash": "E2",
+          "size": 1,
+          "mtime": 0
+        },
+        "f.md": {
+          "hash": "F5",
+          "size": 1,
+          "mtime": 0
+        },
+        "new/old.md": {
+          "hash": "M",
+          "size": 1,
+          "mtime": 0
+        },
+        ".inkfish/x": {
+          "hash": "Z",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "tombstones": {},
+      "want": "push|a.md|A2;pull|b.md|B2;delRemote|c.md;delLocal|d.md;merge|e.md|note|E3|E2|E|-|-;merge|f.md|note|F4|F5|F|-|-;mvLocal|old.md|new/old.md"
+    },
+    {
+      "name": "edit wins over delete",
+      "base": {
+        "x.md": "X"
+      },
+      "local": {},
+      "remote": {
+        "x.md": {
+          "hash": "X2",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "tombstones": {},
+      "want": "pull|x.md|X2"
+    },
+    {
+      "name": "tombstone: unchanged copy deleted again",
+      "base": {},
+      "local": {},
+      "remote": {
+        "x.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "tombstones": {
+        "x.md": {
+          "hash": "X",
+          "mtime": 0,
+          "at": 1
+        }
+      },
+      "want": "delRemote|x.md"
+    },
+    {
+      "name": "tombstone: edited copy is real work",
+      "base": {},
+      "local": {},
+      "remote": {
+        "x.md": {
+          "hash": "X2",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "tombstones": {
+        "x.md": {
+          "hash": "X",
+          "mtime": 0,
+          "at": 1
+        }
+      },
+      "want": "pull|x.md|X2"
+    },
+    {
+      "name": "tombstone: re-created locally pushes",
+      "base": {},
+      "local": {
+        "x.md": {
+          "hash": "Y",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "remote": {
+        "x.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "tombstones": {
+        "x.md": {
+          "hash": "X",
+          "mtime": 0,
+          "at": 1
+        }
+      },
+      "want": "push|x.md|Y"
+    },
+    {
+      "name": "tombstone: same bytes with a new mtime is a restore",
+      "base": {},
+      "local": {},
+      "remote": {
+        "x.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 5
+        }
+      },
+      "tombstones": {
+        "x.md": {
+          "hash": "X",
+          "mtime": 0,
+          "at": 1
+        }
+      },
+      "want": "pull|x.md|X"
+    }
+  ],
+  "need": {
+    "opsLocal": {
+      "a.png": {
+        "hash": "H",
+        "size": 1,
+        "mtime": 0
+      }
+    },
+    "opsRemote": {
+      "a.png": {
+        "hash": "H",
+        "size": 1,
+        "mtime": 0
+      },
+      "copy.png": {
+        "hash": "H",
+        "size": 1,
+        "mtime": 0
+      },
+      "n.md": {
+        "hash": "N",
+        "size": 1,
+        "mtime": 0
+      }
+    },
+    "opsBase": {},
+    "want": [
+      "N"
+    ]
+  },
+  "conflictPath": {
+    "path": "work/Idea.md",
+    "device": "Pixel 8",
+    "atMs": 1791410640000,
+    "want": "work/Idea (conflict · Pixel 8 · 2026-10-08 0904).md"
+  },
+  "conflictOriginal": [
+    {
+      "input": "Work/a (conflict · Mac · 2026-10-19 1801).md",
+      "want": "Work/a.md",
+      "none": false,
+      "got": "Work/a.md"
+    },
+    {
+      "input": "Work/a (conflict · Mac · 2026-10-19 1801 #2).md",
+      "want": "Work/a.md",
+      "none": false,
+      "got": "Work/a.md"
+    },
+    {
+      "input": "Work/a.md",
+      "want": "",
+      "none": true,
+      "got": null
+    },
+    {
+      "input": "Work/a (conflict · Pixel 8/Pro · 2026-10-19 1801).md",
+      "want": "",
+      "none": true,
+      "got": null
+    }
+  ],
+  "bumpOriginal": [
+    {
+      "input": "Work/a 2.md",
+      "want": "Work/a.md",
+      "none": false,
+      "got": "Work/a.md"
+    },
+    {
+      "input": "Work/2026 10.md",
+      "want": "Work/2026.md",
+      "none": false,
+      "got": "Work/2026.md"
+    },
+    {
+      "input": "Work/a 12.md",
+      "want": "Work/a.md",
+      "none": false,
+      "got": "Work/a.md"
+    },
+    {
+      "input": "Work/a.md",
+      "want": "",
+      "none": true,
+      "got": null
+    },
+    {
+      "input": "Work/a 0.md",
+      "want": "",
+      "none": true,
+      "got": null
+    }
+  ],
+  "caseAdoptions": [
+    {
+      "local": {
+        "work/x.md": {
+          "hash": "1",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "remote": {
+        "Work/x.md": {
+          "hash": "1",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "want": "mv|work/x.md|Work/x.md"
+    },
+    {
+      "local": {
+        "work/x.png": {
+          "hash": "1",
+          "size": 1,
+          "mtime": 0
+        },
+        "WORK/x.png": {
+          "hash": "2",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "remote": {
+        "Work/x.png": {
+          "hash": "1",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "want": ""
+    }
+  ],
+  "redundantCopies": [
+    {
+      "m": {
+        "Work/a.md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1801).md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1802).md": {
+          "hash": "B",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1803).md": {
+          "hash": "B",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/b 2.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/b.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "bumps": false,
+      "want": "Work/a (conflict · Mac · 2026-10-19 1801).md;Work/a (conflict · Mac · 2026-10-19 1803).md"
+    },
+    {
+      "m": {
+        "Work/a.md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1801).md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1802).md": {
+          "hash": "B",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1803).md": {
+          "hash": "B",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/b 2.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/b.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "bumps": true,
+      "want": "Work/a (conflict · Mac · 2026-10-19 1801).md;Work/a (conflict · Mac · 2026-10-19 1803).md;Work/b 2.md"
+    }
+  ],
+  "rebaseCase": [
+    {
+      "base": {
+        "Work/x.md": "H"
+      },
+      "remote": {
+        "work/x.md": {
+          "hash": "1",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "want": "work/x.md=H"
+    },
+    {
+      "base": {
+        "work/x.md": "H"
+      },
+      "remote": {
+        "work/x.md": {
+          "hash": "1",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "want": "work/x.md=H"
+    }
+  ],
+  "renameEntries": [
+    {
+      "m": {
+        "b.md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "moves": [
+        {
+          "from": "a.md",
+          "to": "b.md"
+        }
+      ],
+      "want": "b.md=A"
+    },
+    {
+      "m": {
+        "b.md": {
+          "hash": "B",
+          "size": 1,
+          "mtime": 0
+        },
+        "c.md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "moves": [
+        {
+          "from": "a.md",
+          "to": "c.md"
+        }
+      ],
+      "want": "b.md=B;c.md=A"
+    }
+  ],
+  "copyExists": [
+    {
+      "path": "Work/a.md",
+      "hash": "A",
+      "m": {
+        "Work/a.md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1801).md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1802).md": {
+          "hash": "B",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1803).md": {
+          "hash": "B",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/b 2.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/b.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "want": true
+    },
+    {
+      "path": "Work/a.md",
+      "hash": "Z",
+      "m": {
+        "Work/a.md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1801).md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1802).md": {
+          "hash": "B",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1803).md": {
+          "hash": "B",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/b 2.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/b.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "want": false
+    },
+    {
+      "path": "Work/other.md",
+      "hash": "A",
+      "m": {
+        "Work/a.md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1801).md": {
+          "hash": "A",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1802).md": {
+          "hash": "B",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/a (conflict · Mac · 2026-10-19 1803).md": {
+          "hash": "B",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/b 2.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 0
+        },
+        "Work/b.md": {
+          "hash": "X",
+          "size": 1,
+          "mtime": 0
+        }
+      },
+      "want": false
+    }
+  ],
+  "renameScore": [
+    {
+      "from": "a.md",
+      "before": "---\nid: n-1\n---\nx\n",
+      "to": "b.md",
+      "after": "---\nid: n-1\n---\ntotally different\n",
+      "want": 1
+    },
+    {
+      "from": "a.md",
+      "before": "---\nid: n-1\n---\nsame\nsame2\nsame3\n",
+      "to": "b.md",
+      "after": "---\nid: n-2\n---\nsame\nsame2\nsame3\n",
+      "want": 0
+    },
+    {
+      "from": "work/Untitled.md",
+      "before": "# Untitled\n\n- milk\n- eggs\n- bread\n- coffee\n",
+      "to": "work/Groceries.md",
+      "after": "# Groceries\n\n- milk\n- eggs\n- bread\n- coffee\n",
+      "want": 0.95
+    },
+    {
+      "from": "work/Untitled.md",
+      "before": "# Untitled\n\n- milk\n- eggs\n- bread\n- coffee\n",
+      "to": "work/Other.md",
+      "after": "# Other\n\nnothing alike\nhere at all\nreally\n",
+      "want": 0
+    },
+    {
+      "from": "work/Untitled 2.md",
+      "before": "",
+      "to": "work/Groceries.md",
+      "after": "# Groceries\n",
+      "want": 0.6
+    },
+    {
+      "from": "work/Notes.md",
+      "before": "",
+      "to": "work/Groceries.md",
+      "after": "# Groceries\n",
+      "want": 0
+    },
+    {
+      "from": "work/Untitled.md",
+      "before": "",
+      "to": "other/Groceries.md",
+      "after": "# Groceries\n",
+      "want": 0
+    },
+    {
+      "from": "a.md",
+      "before": "one\n",
+      "to": "b.md",
+      "after": "two\n",
+      "want": 0
+    },
+    {
+      "from": "a.md",
+      "before": "one\n",
+      "to": "b.md",
+      "after": "one\n",
+      "want": 0.95
+    }
+  ],
+  "pipeline": {
+    "planWant": "pull|work/Groceries.md|h2;delLocal|work/Untitled.md",
+    "pairGone": "work/Untitled.md",
+    "pairAdded": "work/Groceries.md",
+    "pairScore": 0.95,
+    "opsWant": "mvLocal|work/Untitled.md|work/Groceries.md;pull|work/Groceries.md|h2"
+  }
+}

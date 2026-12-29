@@ -1,0 +1,502 @@
+/// Sync planning, ported from `src/shared/sync/plan.ts`: compare the local and
+/// remote manifests against the last agreed state (`base`) and decide what
+/// happens to every path. Pure — the platform layer (SyncFs, L4c) does the I/O.
+///
+/// Gaps vs the oracle: path sort order is UTF-8 byte order (TS sorts UTF-16
+/// code units) — identical for ASCII and BMP paths, which is all the vault
+/// manifests carry in practice.
+namespace inkfish_core
+
+// ---------------------------------------------------------------------------
+// Wire types (manifest entries and tombstones travel in JSON bodies)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct SyncEntry {
+    pub hash: str
+    pub size: u64
+    pub mtime: u64
+}
+
+/// A deletion this device made, remembered after the base entry is gone: the
+/// content that was deleted and when. Without it, a stale copy left on the
+/// other side (trash restore, an editor re-saving, a device that was offline)
+/// looks like a brand-new file on the next run and is pulled back.
+@derive(std.Json)
+pub struct SyncTombstone {
+    /// sha256 of the deleted content.
+    pub hash: str
+    /// mtime of the deleted copy on the other side (its clock). A copy that
+    /// comes back with the same bytes *and* mtime is the stale one.
+    pub mtime: u64
+    /// When it was deleted (epoch ms), for pruning.
+    pub at: u64
+}
+
+pub enum SyncMergeKind {
+    Note
+    Daily
+    Binary
+}
+
+pub enum SyncOp {
+    Pull { path: str, hash: str }
+    Push { path: str, hash: str }
+    DeleteLocal { path: str }
+    DeleteRemote { path: str }
+    MoveLocal { from: str, to: str }
+    MoveRemote { from: str, to: str }
+    Merge { path: str, kind: SyncMergeKind, local: str, remote: str, base: Option<str>, local_from: Option<str>, remote_from: Option<str> }
+}
+
+// ---------------------------------------------------------------------------
+// ignored / mergeKind
+// ---------------------------------------------------------------------------
+
+/// The ignore rules (plan.ts IGNORE): `.inkfish/` trees, `.DS_Store`,
+/// `.trash/`, `.obsidian/` segments, `~` and `.tmp` suffixes.
+pub fn sync_ignored(p: str) -> bool {
+    if std.text.starts_with(p, ".inkfish/") { return true }
+    if std.text.ends_with(p, ".DS_Store") {
+        let n = p.len()
+        if n == 9u64 { return true }
+        if n > 9u64 && std.text.byte(p, n - 10u64) == 0x2fu8 { return true }
+    }
+    if std.text.starts_with(p, ".trash/") || std.text.contains(p, "/.trash/") { return true }
+    if std.text.starts_with(p, ".obsidian/") || std.text.contains(p, "/.obsidian/") { return true }
+    if std.text.ends_with(p, "~") { return true }
+    if std.text.ends_with(p, ".tmp") { return true }
+    return false
+}
+
+/// daily/YYYY-MM-DD.md → Daily; .md/.markdown/.txt (case-insensitive) → Note;
+/// everything else Binary.
+pub fn sync_merge_kind(p: str) -> SyncMergeKind {
+    if std.text.starts_with(p, "daily/") {
+        let rest = p.len() - 6u64
+        if rest == 13u64 {
+            let ok = sync_kind_digits(p, 6u64, 4u64) && sync_kind_dash(p, 10u64) && sync_kind_digits(p, 11u64, 2u64) && sync_kind_dash(p, 13u64) && sync_kind_digits(p, 14u64, 2u64) && std.text.ends_with(p, ".md")
+            if ok { return SyncMergeKind.Daily }
+        }
+    }
+    let lower = std.text.lower(p)
+    if std.text.ends_with(lower, ".md") || std.text.ends_with(lower, ".markdown") || std.text.ends_with(lower, ".txt") {
+        return SyncMergeKind.Note
+    }
+    return SyncMergeKind.Binary
+}
+
+priv fn sync_kind_digits(p: str, at: u64, count: u64) -> bool {
+    let i = at
+    let all = true
+    let k = 0u64
+    while k < count {
+        let c = std.text.byte(p, i + k)
+        if c < 0x30u8 || c > 0x39u8 { all = false }
+        k += 1u64
+    }
+    return all
+}
+
+priv fn sync_kind_dash(p: str, at: u64) -> bool {
+    return std.text.byte(p, at) == 0x2du8
+}
+
+// ---------------------------------------------------------------------------
+// plan
+// ---------------------------------------------------------------------------
+
+priv fn sync_opt_hash(move entry: Option<SyncEntry>) -> Option<str> {
+    match move entry {
+        Option.Some(e) => Option.Some(e.hash),
+        Option.None => Option.None,
+    }
+}
+
+priv fn sync_opt_eq(move a: Option<str>, move b: Option<str>) -> bool {
+    match move a {
+        Option.None => match move b { Option.None => true, Option.Some(_) => false },
+        Option.Some(x) => match move b { Option.Some(y) => x == y, Option.None => false },
+    }
+}
+
+pub fn sync_plan(local: std.Map<str, SyncEntry>, remote: std.Map<str, SyncEntry>, base: std.Map<str, str>, tombstones: std.Map<str, SyncTombstone>) -> Vec<SyncOp> {
+    let paths = std.Map.keys(local)
+    let r_keys = std.Map.keys(remote)
+    let b_keys = std.Map.keys(base)
+    let t_keys = std.Map.keys(tombstones)
+    let all = paths
+    let i = 0u64
+    while i < r_keys.len() { all.push(r_keys[i].clone()); i += 1u64 }
+    let j = 0u64
+    while j < b_keys.len() { all.push(b_keys[j].clone()); j += 1u64 }
+    let k = 0u64
+    while k < t_keys.len() { all.push(t_keys[k].clone()); k += 1u64 }
+    std.Vec.sort(mut all)
+    std.Vec.dedup(mut all)
+
+    let ops = Vec.new<SyncOp>()
+    let pi = 0u64
+    while pi < all.len() {
+        let path = all[pi].clone()
+        pi += 1u64
+        if sync_ignored(path) { continue }
+        let l = std.Map.lookup_str(local, path.clone())
+        let r = std.Map.lookup_str(remote, path.clone())
+        let b = std.Map.lookup_str(base, path.clone())
+        let t = std.Map.lookup_str(tombstones, path.clone())
+        let lh = sync_opt_hash(l.clone())
+        let rh = sync_opt_hash(r.clone())
+        if sync_opt_eq(lh.clone(), rh.clone()) { continue } // in sync (or gone on both)
+
+        // A copy of what this device deleted comes back unchanged: delete it
+        // again instead of pulling it in. Different content is a real edit.
+        let r_mtime = match move r.clone() { Option.Some(e) => e.mtime, Option.None => 0u64 }
+        let t_c = t.clone()
+        let acted = false
+        match move t_c {
+            Option.Some(ts) => {
+                let redelete = lh.is_none() && sync_opt_eq(rh.clone(), Option.Some(ts.hash.clone())) && r_mtime == ts.mtime
+                if redelete {
+                    ops.push(SyncOp.DeleteRemote { path: path.clone() })
+                    acted = true
+                }
+                if !acted && lh.is_some() && sync_opt_eq(rh.clone(), Option.Some(ts.hash)) {
+                    let h = match move lh.clone() { Option.Some(v) => v, Option.None => "" }
+                    ops.push(SyncOp.Push { path: path.clone(), hash: h })
+                    acted = true
+                }
+            }
+            Option.None => ()
+        }
+        if acted { continue }
+
+        if sync_opt_eq(lh.clone(), b.clone()) {
+            match move r {
+                Option.Some(e) => ops.push(SyncOp.Pull { path: path.clone(), hash: e.hash }),
+                Option.None => ops.push(SyncOp.DeleteLocal { path: path.clone() }),
+            }
+        } else if sync_opt_eq(rh.clone(), b.clone()) {
+            match move l {
+                Option.Some(e) => ops.push(SyncOp.Push { path: path.clone(), hash: e.hash }),
+                Option.None => ops.push(SyncOp.DeleteRemote { path: path.clone() }),
+            }
+        } else if lh.is_none() {
+            // deleted here, edited there: edit wins
+            let h = match move rh { Option.Some(v) => v, Option.None => "" }
+            ops.push(SyncOp.Pull { path: path.clone(), hash: h })
+        } else if rh.is_none() {
+            // edited here, deleted there: edit wins
+            let h = match move lh { Option.Some(v) => v, Option.None => "" }
+            ops.push(SyncOp.Push { path: path.clone(), hash: h })
+        } else {
+            let lh2 = match move lh { Option.Some(v) => v, Option.None => "" }
+            let rh2 = match move rh { Option.Some(v) => v, Option.None => "" }
+            ops.push(SyncOp.Merge { path: path.clone(), kind: sync_merge_kind(path.clone()), local: lh2, remote: rh2, base: b, local_from: Option.None, remote_from: Option.None })
+        }
+    }
+    sync_detect_moves(mut ops, base, tombstones)
+    return ops
+}
+
+/// delete X + add Y of X's exact content on the same side → a move (no
+/// transfer). Two passes: deleteLocal+pull → moveLocal, then deleteRemote+push
+/// → moveRemote. A remembered deletion never turns back into a move.
+priv fn sync_detect_moves(mut ops: Vec<SyncOp>, base: std.Map<str, str>, tombstones: std.Map<str, SyncTombstone>) {
+    sync_pair_pass(0u64, mut ops, base, tombstones)
+    sync_pair_pass(1u64, mut ops, base, tombstones)
+}
+
+/// which: 0 = deleteLocal+pull → moveLocal; 1 = deleteRemote+push → moveRemote.
+priv fn sync_pair_pass(which: u64, mut out: Vec<SyncOp>, base: std.Map<str, str>, tombstones: std.Map<str, SyncTombstone>) {
+    // Snapshot of the deletion paths (TS filters `out` once per pass).
+    let dels = Vec.new<str>()
+    let i = 0u64
+    while i < out.len() {
+        let o = out[i]
+        match move o.clone() {
+            SyncOp.DeleteLocal { path } => { if which == 0u64 { dels.push(path) } }
+            SyncOp.DeleteRemote { path } => { if which == 1u64 { dels.push(path) } }
+            _ => ()
+        }
+        i += 1u64
+    }
+    let di = 0u64
+    while di < dels.len() {
+        let d_path = dels[di].clone()
+        di += 1u64
+        if tombstones.contains_str(d_path) { continue }
+        let h = base.lookup_str(d_path)
+        match move h {
+            Option.None => ()
+            Option.Some(hsh) => {
+                // First add of that exact content whose path is new (not in base).
+                let a_idx = std.u64.MAX
+                let a_path = ""
+                let j = 0u64
+                while j < out.len() && a_idx == std.u64.MAX {
+                    let o = out[j].clone()
+                    let is_add = match move o.clone() {
+                        SyncOp.Pull { hash, .. } => which == 0u64 && hash == hsh,
+                        SyncOp.Push { hash, .. } => which == 1u64 && hash == hsh,
+                        _ => false
+                    }
+                    if is_add {
+                        let o_path = match move o.clone() {
+                            SyncOp.Pull { path, .. } => path,
+                            SyncOp.Push { path, .. } => path,
+                            _ => ""
+                        }
+                        if !base.contains_str(o_path) { a_idx = j; a_path = o_path }
+                    }
+                    j += 1u64
+                }
+                if a_idx == std.u64.MAX { continue }
+                // Remove d, then replace a with the move (splice semantics).
+                let d_idx = sync_find_del_index(out.view_of(), which, d_path)
+                let _ = std.Vec.remove(mut out, d_idx) catch { std.NotFound => SyncOp.DeleteLocal { path: "" } }
+                let a_idx2 = sync_find_add_index(out.view_of(), which, a_path)
+                let _ = std.Vec.remove(mut out, a_idx2) catch { std.NotFound => SyncOp.DeleteLocal { path: "" } }
+                let mv = if which == 0u64 { SyncOp.MoveLocal { from: d_path.clone(), to: a_path.clone() } } else { SyncOp.MoveRemote { from: d_path.clone(), to: a_path.clone() } }
+                std.Vec.insert(mut out, a_idx2, mv) catch { std.NotFound => () }
+            }
+        }
+    }
+}
+
+priv fn sync_find_del_index(ops: [SyncOp], which: u64, path: str) -> u64 {
+    let i = 0u64
+    while i < ops.len() {
+        let o = ops[i]
+        let hit = match move o.clone() {
+            SyncOp.DeleteLocal { path: p, .. } => which == 0u64 && p == path,
+            SyncOp.DeleteRemote { path: p, .. } => which == 1u64 && p == path,
+            _ => false
+        }
+        if hit { return i }
+        i += 1u64
+    }
+    return std.u64.MAX
+}
+
+priv fn sync_find_add_index(ops: [SyncOp], which: u64, path: str) -> u64 {
+    let i = 0u64
+    while i < ops.len() {
+        let o = ops[i]
+        let hit = match move o.clone() {
+            SyncOp.Pull { path: p, .. } => which == 0u64 && p == path,
+            SyncOp.Push { path: p, .. } => which == 1u64 && p == path,
+            _ => false
+        }
+        if hit { return i }
+        i += 1u64
+    }
+    return std.u64.MAX
+}
+
+/// Hashes the local side must fetch (pulls/merges whose content it doesn't
+/// already hold anywhere).
+pub fn sync_needed_from_remote(ops: [SyncOp], local: std.Map<str, SyncEntry>) -> Vec<str> {
+    let have = std.Map.values(local)
+    let have_hashes = Vec.new<str>()
+    let i = 0u64
+    while i < have.len() { have_hashes.push(have[i].hash.clone()); i += 1u64 }
+    let need = Vec.new<str>()
+    let j = 0u64
+    while j < ops.len() {
+        let o = ops[j]
+        let want: Option<str> = match move o.clone() {
+            SyncOp.Pull { hash, .. } => Option.Some(hash),
+            SyncOp.Merge { remote, .. } => Option.Some(remote),
+            _ => Option.None
+        }
+        match move want {
+            Option.Some(h) => {
+                if !have_hashes.contains(h) && !need.contains(h) { need.push(h) }
+            }
+            Option.None => ()
+        }
+        j += 1u64
+    }
+    return need
+}
+
+// ---------------------------------------------------------------------------
+// resolveMerge
+// ---------------------------------------------------------------------------
+
+pub enum SyncWriteSide {
+    Local
+    Remote
+}
+
+/// The three texts a merge op reads: the cached base (None when missing),
+/// local and remote contents.
+pub struct SyncMergeInput {
+    pub base: Option<str>
+    pub local: str
+    pub remote: str
+}
+
+pub struct SyncWrite {
+    pub path: str
+    /// Text to write on BOTH sides.
+    pub text: Option<str>
+    /// Or: copy this side's content to the conflict path on both sides.
+    pub from: Option<SyncWriteSide>
+    /// The text at `path` contains unresolved inline merge markers.
+    pub conflict: bool
+}
+
+/// Resolve one `merge` op. Text merges write one common text to the original
+/// path, using inline markers for irreconcilable hunks. Binary conflicts keep
+/// both files because arbitrary bytes cannot carry a readable diff.
+pub fn sync_resolve_merge(path: str, move kind: SyncMergeKind, move input: SyncMergeInput, remote_device: str, at_ns: i64, preferred: SyncWriteSide) -> Vec<SyncWrite> needs { std.sys.Clock } {
+    match move kind {
+        SyncMergeKind.Daily => {
+            let merged = sync_merge_daily(input.local, input.remote, input.base)
+            let w = SyncWrite { path: path.clone(), text: Option.Some(merged), from: Option.None, conflict: false }
+            let out = Vec.new<SyncWrite>()
+            out.push(w)
+            return out
+        }
+        SyncMergeKind.Note => {
+            // With a base, clean hunks merge and overlapping hunks become
+            // markers. If the cached base is missing, merge against the line
+            // LCS instead of embedding both whole files.
+            let base_text = input.base
+            let r = match move base_text {
+                Option.None => sync_merge_no_base(input.local, input.remote),
+                Option.Some(b) => sync_merge_note(b, input.local, input.remote),
+            }
+            let w = SyncWrite { path: path.clone(), text: Option.Some(r.text), from: Option.None, conflict: !r.clean }
+            let out = Vec.new<SyncWrite>()
+            out.push(w)
+            return out
+        }
+        SyncMergeKind.Binary => {
+            let loser = match move preferred.clone() { SyncWriteSide.Local => SyncWriteSide.Remote, SyncWriteSide.Remote => SyncWriteSide.Local }
+            let conflict_at = sync_conflict_path(path.clone(), remote_device, at_ns, 1u64)
+            let w1 = SyncWrite { path: path.clone(), text: Option.None, from: Option.Some(preferred.clone()), conflict: false }
+            let w2 = SyncWrite { path: conflict_at, text: Option.None, from: Option.Some(loser), conflict: false }
+            let out = Vec.new<SyncWrite>()
+            out.push(w1)
+            out.push(w2)
+            return out
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical rendering — the parity vectors compare these shows against the
+// oracle's JSON.stringify shapes (rendered identically in capture_planner.ts).
+// ---------------------------------------------------------------------------
+
+priv fn sync_esc(s: str) -> str {
+    // Copy whole runs between special chars — a single-byte substr of a
+    // multi-byte char would re-encode through push (Â· bug).
+    let out = std.text.with_capacity(s.len() + 8u64)
+    let n = s.len()
+    let run_start = 0u64
+    let run = run_start
+    let i = 0u64
+    while i <= n {
+        let special = i < n && (std.text.byte(s, i) == 0x0au8 || std.text.byte(s, i) == 0x7cu8)
+        if special || i == n {
+            if i > run { std.text.push(mut out, sync_substr(s, run, i)) }
+            if i < n {
+                if std.text.byte(s, i) == 0x0au8 { std.text.push(mut out, "\\n") } else { std.text.push(mut out, "\\p") }
+            }
+            run = i + 1u64
+        }
+        i += 1u64
+    }
+    return out
+}
+
+pub fn sync_op_show(move op: SyncOp) -> str {
+    let out = std.text.with_capacity(64u64)
+    match move op {
+        SyncOp.Pull { path, hash } => {
+            std.text.push(mut out, "pull|"); std.text.push(mut out, sync_esc(path)); std.text.push(mut out, "|"); std.text.push(mut out, sync_esc(hash))
+        }
+        SyncOp.Push { path, hash } => {
+            std.text.push(mut out, "push|"); std.text.push(mut out, sync_esc(path)); std.text.push(mut out, "|"); std.text.push(mut out, sync_esc(hash))
+        }
+        SyncOp.DeleteLocal { path } => {
+            std.text.push(mut out, "delLocal|"); std.text.push(mut out, sync_esc(path))
+        }
+        SyncOp.DeleteRemote { path } => {
+            std.text.push(mut out, "delRemote|"); std.text.push(mut out, sync_esc(path))
+        }
+        SyncOp.MoveLocal { from, to } => {
+            std.text.push(mut out, "mvLocal|"); std.text.push(mut out, sync_esc(from)); std.text.push(mut out, "|"); std.text.push(mut out, sync_esc(to))
+        }
+        SyncOp.MoveRemote { from, to } => {
+            std.text.push(mut out, "mvRemote|"); std.text.push(mut out, sync_esc(from)); std.text.push(mut out, "|"); std.text.push(mut out, sync_esc(to))
+        }
+        SyncOp.Merge { path, kind, local, remote, base, local_from, remote_from } => {
+            std.text.push(mut out, "merge|"); std.text.push(mut out, sync_esc(path)); std.text.push(mut out, "|")
+            match move kind {
+                SyncMergeKind.Note => std.text.push(mut out, "note"),
+                SyncMergeKind.Daily => std.text.push(mut out, "daily"),
+                SyncMergeKind.Binary => std.text.push(mut out, "binary")
+            }
+            std.text.push(mut out, "|"); std.text.push(mut out, sync_esc(local)); std.text.push(mut out, "|"); std.text.push(mut out, sync_esc(remote)); std.text.push(mut out, "|")
+            match move base {
+                Option.Some(v) => std.text.push(mut out, sync_esc(v)),
+                Option.None => std.text.push(mut out, "-")
+            }
+            std.text.push(mut out, "|")
+            match move local_from {
+                Option.Some(v) => std.text.push(mut out, sync_esc(v)),
+                Option.None => std.text.push(mut out, "-")
+            }
+            std.text.push(mut out, "|")
+            match move remote_from {
+                Option.Some(v) => std.text.push(mut out, sync_esc(v)),
+                Option.None => std.text.push(mut out, "-")
+            }
+        }
+    }
+    return out
+}
+
+pub fn sync_ops_show(ops: [SyncOp]) -> str {
+    let out = std.text.with_capacity(64u64)
+    let i = 0u64
+    while i < ops.len() {
+        if i > 0u64 { std.text.push(mut out, ";") }
+        std.text.push(mut out, sync_op_show(ops[i].clone()))
+        i += 1u64
+    }
+    return out
+}
+
+pub fn sync_write_show(move w: SyncWrite) -> str {
+    let out = std.text.with_capacity(64u64)
+    std.text.push(mut out, "W|"); std.text.push(mut out, sync_esc(w.path)); std.text.push(mut out, "|")
+    match move w.text {
+        Option.Some(t) => std.text.push(mut out, sync_esc(t)),
+        Option.None => std.text.push(mut out, "-")
+    }
+    std.text.push(mut out, "|")
+    match move w.from {
+        Option.Some(SyncWriteSide.Local) => std.text.push(mut out, "local"),
+        Option.Some(SyncWriteSide.Remote) => std.text.push(mut out, "remote"),
+        Option.None => std.text.push(mut out, "-")
+    }
+    std.text.push(mut out, if w.conflict { "|1" } else { "|0" })
+    return out
+}
+
+pub fn sync_writes_show(ws: [SyncWrite]) -> str {
+    let out = std.text.with_capacity(64u64)
+    let i = 0u64
+    while i < ws.len() {
+        if i > 0u64 { std.text.push(mut out, ";") }
+        std.text.push(mut out, sync_write_show(ws[i].clone()))
+        i += 1u64
+    }
+    return out
+}

@@ -1,0 +1,574 @@
+/// Rename detection for notes whose content changed on the way, ported from
+/// `src/shared/sync/renames.ts`.
+///
+/// `plan()` already turns delete X + add Y of X's exact bytes into a move. A
+/// Mac title rename (`# Untitled` → `# Groceries` renames the file to
+/// `Groceries.md`) or an edit made right before a sidebar rename changes the
+/// bytes too, so the planner sees "X gone, Y new". This pass pairs those back
+/// up by looking at the note text: same front matter `id`, or the same body
+/// once the title line is ignored.
+///
+/// Paired ops become a move plus a pull/push/merge, so the phone keeps one
+/// note (open editor, trash, links) instead of trashing X and adding Y.
+namespace inkfish_core
+
+pub enum SyncSide {
+    Local
+    Remote
+}
+
+pub struct SyncGone {
+    pub path: str
+    /// The side where `path` disappeared.
+    pub side: SyncSide
+    /// The other side edited `path` since the last sync.
+    pub edited: bool
+}
+
+pub struct SyncAdded {
+    pub path: str
+    /// The side the new path appeared on.
+    pub side: SyncSide
+    pub hash: str
+}
+
+pub struct SyncRenameCands {
+    pub gone: Vec<SyncGone>
+    pub added: Vec<SyncAdded>
+}
+
+pub struct SyncRenamePair {
+    pub gone: SyncGone
+    pub added: SyncAdded
+    pub score: f64
+}
+
+pub enum SyncTextWhich {
+    Gone
+    Added
+}
+
+priv fn sync_side_eq(a: SyncSide, b: SyncSide) -> bool {
+    return (a is .Local && b is .Local) || (a is .Remote && b is .Remote)
+}
+
+/// Notes only (binary moves are exact-hash and already handled by plan;
+/// inbox/day logs are app-named).
+pub fn sync_is_note(path: str) -> bool {
+    let is_note_kind = match move sync_merge_kind(path) { SyncMergeKind.Note => true, _ => false }
+    return is_note_kind && !std.text.starts_with(path, "inbox/") && !std.text.starts_with(path, "daily/")
+}
+
+/// Candidates for rename pairing in a plan: X gone on one side, Y new on that
+/// same side.
+pub fn sync_rename_candidates(ops: [SyncOp], local: std.Map<str, SyncEntry>, remote: std.Map<str, SyncEntry>, base: std.Map<str, str>) -> SyncRenameCands {
+    let gone = Vec.new<SyncGone>()
+    let added = Vec.new<SyncAdded>()
+    let i = 0u64
+    while i < ops.len() {
+        let o = ops[i].clone()
+        i += 1u64
+        match move o {
+            SyncOp.DeleteLocal { path } => {
+                if sync_is_note(path) { gone.push(SyncGone { path: path, side: SyncSide.Remote, edited: false }) }
+            }
+            SyncOp.DeleteRemote { path } => {
+                if sync_is_note(path) { gone.push(SyncGone { path: path, side: SyncSide.Local, edited: false }) }
+            }
+            SyncOp.Push { path, hash } => {
+                // Edited here, gone there (edit-beats-delete) — or brand new here.
+                if sync_is_note(path) {
+                    if base.contains_str(path) && !remote.contains_str(path) {
+                        gone.push(SyncGone { path: path.clone(), side: SyncSide.Remote, edited: true })
+                    } else if !base.contains_str(path) && !remote.contains_str(path) {
+                        added.push(SyncAdded { path: path, side: SyncSide.Local, hash: hash })
+                    }
+                }
+            }
+            SyncOp.Pull { path, hash } => {
+                if sync_is_note(path) {
+                    if base.contains_str(path) && !local.contains_str(path) {
+                        gone.push(SyncGone { path: path.clone(), side: SyncSide.Local, edited: true })
+                    } else if !base.contains_str(path) && !local.contains_str(path) {
+                        added.push(SyncAdded { path: path, side: SyncSide.Remote, hash: hash })
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    // X gone on the Mac pairs with Y new on the Mac, and the same on the phone.
+    let gone2 = Vec.new<SyncGone>()
+    let gi = 0u64
+    while gi < gone.len() {
+        let g = gone[gi].clone()
+        gi += 1u64
+        let has = false
+        let ai = 0u64
+        while ai < added.len() && !has {
+            if sync_side_eq(added[ai].side, g.side) { has = true }
+            ai += 1u64
+        }
+        if has { gone2.push(g) }
+    }
+    let added2 = Vec.new<SyncAdded>()
+    let ai2 = 0u64
+    while ai2 < added.len() {
+        let a = added[ai2].clone()
+        ai2 += 1u64
+        let has = false
+        let gi2 = 0u64
+        while gi2 < gone.len() && !has {
+            if sync_side_eq(gone[gi2].side, a.side) { has = true }
+            gi2 += 1u64
+        }
+        if has { added2.push(a) }
+    }
+    return SyncRenameCands { gone: gone2, added: added2 }
+}
+
+// ---------------------------------------------------------------------------
+// text similarity
+// ---------------------------------------------------------------------------
+
+pub struct SyncFmBlock {
+    pub fm: str
+    pub body: str
+}
+
+priv fn sync_fm_block(md: str) -> SyncFmBlock {
+    if std.text.starts_with(md, "---") {
+        let end = std.text.find_from(md, "\n---", 3u64) catch { std.NotFound => std.u64.MAX }
+        if end != std.u64.MAX {
+            return SyncFmBlock { fm: sync_substr(md, 3u64, end), body: sync_substr(md, end + 4u64, md.len()) }
+        }
+    }
+    return SyncFmBlock { fm: "", body: md.clone() }
+}
+
+priv fn sync_unquote(s: str) -> str {
+    let n = s.len()
+    if n >= 2u64 {
+        let f = std.text.byte(s, 0u64)
+        let l = std.text.byte(s, n - 1u64)
+        if (f == 0x27u8 && l == 0x27u8) || (f == 0x22u8 && l == 0x22u8) {
+            return std.text.trim(sync_substr(s, 1u64, n - 1u64))
+        }
+    }
+    return std.text.trim(s)
+}
+
+/// Front matter `id:`, quoted or bare — the decisive rename signal.
+priv fn sync_front_id(md: str) -> Option<str> {
+    let fb = sync_fm_block(md)
+    let lines = std.text.split(fb.fm, "\n")
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1u64
+        if std.text.starts_with(line, "id:") {
+            let captured = std.text.trim(sync_substr(line, 3u64, line.len()))
+            if captured.len() > 0u64 {
+                let u = sync_unquote(captured)
+                if u.len() > 0u64 { return Option.Some(u) }
+                return Option.None
+            }
+        }
+    }
+    return Option.None
+}
+
+/// Body lines that identify a note: front matter, the title heading and blank
+/// lines dropped.
+priv fn sync_content_lines(md: str) -> Vec<str> {
+    let fb = sync_fm_block(md)
+    let lines = std.text.split(fb.body, "\n")
+    let trimmed = Vec.new<str>()
+    let i = 0u64
+    while i < lines.len() { trimmed.push(std.text.trim(lines[i])); i += 1u64 }
+    let first = std.u64.MAX
+    let first_v = first
+    let j = 0u64
+    while j < trimmed.len() && first_v == std.u64.MAX {
+        if trimmed[j].len() > 0u64 { first_v = j }
+        j += 1u64
+    }
+    let out = Vec.new<str>()
+    let k = 0u64
+    while k < trimmed.len() {
+        let l = trimmed[k]
+        let is_title = first_v != std.u64.MAX && k == first_v && l.len() >= 2u64 && std.text.byte(l, 0u64) == 0x23u8 && (std.text.byte(l, 1u64) == 0x20u8 || std.text.byte(l, 1u64) == 0x09u8)
+        if l.len() > 0u64 && !is_title { out.push(l.clone()) }
+        k += 1u64
+    }
+    return out
+}
+
+priv fn sync_dir_of(p: str) -> str {
+    let i = sync_last_index_of(p, 0x2fu8)
+    if i == std.u64.MAX { return "" }
+    return sync_substr(p, 0u64, i)
+}
+
+priv fn sync_stem_of(p: str) -> str {
+    let slash = sync_last_index_of(p, 0x2fu8)
+    let name = if slash == std.u64.MAX { p.clone() } else { sync_substr(p, slash + 1u64, p.len()) }
+    let lower = std.text.lower(name)
+    if std.text.ends_with(lower, ".markdown") { return sync_substr(name, 0u64, name.len() - 9u64) }
+    if std.text.ends_with(lower, ".md") { return sync_substr(name, 0u64, name.len() - 3u64) }
+    if std.text.ends_with(lower, ".txt") { return sync_substr(name, 0u64, name.len() - 4u64) }
+    return name
+}
+
+/// The note title the way Mac title sync reads it: front matter `title:`,
+/// else a leading `# H1`.
+priv fn sync_title_of(md: str) -> str {
+    let fb = sync_fm_block(md)
+    let lines = std.text.split(fb.fm, "\n")
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1u64
+        if std.text.starts_with(line, "title:") {
+            let captured = std.text.trim(sync_substr(line, 6u64, line.len()))
+            if captured.len() > 0u64 {
+                let u = sync_unquote(captured)
+                if u.len() > 0u64 { return u }
+            }
+        }
+    }
+    let body_lines = std.text.split(fb.body, "\n")
+    let j = 0u64
+    while j < body_lines.len() {
+        let line = body_lines[j]
+        j += 1u64
+        if std.text.trim(line).len() > 0u64 {
+            // ^#[ \t]+(.+)$ on the RAW line
+            if line.len() >= 3u64 && std.text.byte(line, 0u64) == 0x23u8 {
+                let b1 = std.text.byte(line, 1u64)
+                if b1 == 0x20u8 || b1 == 0x09u8 {
+                    let k = 1u64
+                    while k < line.len() {
+                        let c = std.text.byte(line, k)
+                        if c != 0x20u8 && c != 0x09u8 { break }
+                        k += 1u64
+                    }
+                    if k < line.len() {
+                        let captured = std.text.trim(sync_substr(line, k, line.len()))
+                        if captured.len() > 0u64 { return captured }
+                    }
+                }
+            }
+            return ""
+        }
+    }
+    return ""
+}
+
+priv fn sync_utf8_len(c: u8) -> u64 {
+    if c < 0x80u8 { return 1u64 }
+    if c < 0xe0u8 { return 2u64 }
+    if c < 0xf0u8 { return 3u64 }
+    return 4u64
+}
+
+priv fn sync_utf8_cp(s: str, i: u64) -> u32 {
+    let c = std.text.byte(s, i)
+    if c < 0x80u8 { return c.to_u32() }
+    if c < 0xe0u8 {
+        let b1 = std.text.byte(s, i + 1u64) & 0x3fu8
+        return ((c & 0x1fu8).to_u32() << 6) | b1.to_u32()
+    }
+    if c < 0xf0u8 {
+        let b1 = std.text.byte(s, i + 1u64) & 0x3fu8
+        let b2 = std.text.byte(s, i + 2u64) & 0x3fu8
+        return ((c & 0x0fu8).to_u32() << 12) | (b1.to_u32() << 6) | b2.to_u32()
+    }
+    let b1 = std.text.byte(s, i + 1u64) & 0x3fu8
+    let b2 = std.text.byte(s, i + 2u64) & 0x3fu8
+    let b3 = std.text.byte(s, i + 3u64) & 0x3fu8
+    return ((c & 0x07u8).to_u32() << 18) | (b1.to_u32() << 12) | (b2.to_u32() << 6) | b3.to_u32()
+}
+
+/// Lowercase, every non-letter/non-digit run → one space, trimmed (the
+/// dice-coefficient normalisation). Gap: \p{N} beyond ASCII digits counts as
+/// a separator here (std has no Unicode numeric class).
+priv fn sync_fold_words(s: str) -> str {
+    let lower = std.text.lower(s)
+    let out = std.text.with_capacity(lower.len())
+    let n = lower.len()
+    let i = 0u64
+    while i < n {
+        let c = std.text.byte(lower, i)
+        let clen = sync_utf8_len(c)
+        let cp = sync_utf8_cp(lower, i)
+        let keep = if cp < 128u32 {
+            (cp >= 0x30u32 && cp <= 0x39u32) || (cp >= 0x61u32 && cp <= 0x7au32)
+        } else {
+            std.text.is_alphabetic(std.text.Char(cp))
+        }
+        if keep {
+            std.text.push(mut out, sync_substr(lower, i, i + clen))
+            i += clen
+        } else {
+            std.text.push(mut out, " ")
+            while i < n {
+                let c2 = std.text.byte(lower, i)
+                let cl2 = sync_utf8_len(c2)
+                let cp2 = sync_utf8_cp(lower, i)
+                let keep2 = if cp2 < 128u32 {
+                    (cp2 >= 0x30u32 && cp2 <= 0x39u32) || (cp2 >= 0x61u32 && cp2 <= 0x7au32)
+                } else {
+                    std.text.is_alphabetic(std.text.Char(cp2))
+                }
+                if keep2 { break }
+                i += cl2
+            }
+        }
+    }
+    return std.text.trim(out)
+}
+
+/// Is `path`'s file name the note's title (Mac "filename follows title"),
+/// allowing a ` 2` suffix?
+priv fn sync_named_after_title(path: str, md: str) -> bool {
+    let t = sync_fold_words(sync_title_of(md))
+    if t.len() == 0u64 { return false }
+    let s = sync_fold_words(sync_stem_of(path))
+    if s == t { return true }
+    let prefix = std.text.concat(t, " ")
+    if std.text.starts_with(s, prefix) {
+        let rest = sync_substr(s, t.len() + 1u64, s.len())
+        if rest.len() == 0u64 { return false }
+        let k = 0u64
+        while k < rest.len() {
+            let c = std.text.byte(rest, k)
+            if c < 0x30u8 || c > 0x39u8 { return false }
+            k += 1u64
+        }
+        return true
+    }
+    return false
+}
+
+/// `Untitled`, `Untitled 2`, `untitled 17` … — the placeholder stems.
+priv fn sync_untitled_placeholder(stem: str) -> bool {
+    let s = std.text.lower(stem)
+    if !std.text.starts_with(s, "untitled") { return false }
+    let i = 8u64
+    while i < s.len() {
+        if std.text.byte(s, i) != 0x20u8 { return false }
+        i += 1u64
+        let start = i
+        while i < s.len() {
+            let c = std.text.byte(s, i)
+            if c < 0x30u8 || c > 0x39u8 { break }
+            i += 1u64
+        }
+        if i == start { return false }
+    }
+    return true
+}
+
+/// How sure we are that `after` (at `toPath`) is `before` (at `fromPath`)
+/// renamed: 0 = no, up to 1. A front matter `id` on both sides decides
+/// outright.
+pub fn sync_rename_score(from_path: str, before: str, to_path: str, after: str) -> f64 {
+    let a = sync_front_id(before)
+    let b = sync_front_id(after)
+    let a_v = a.clone()
+    let b_v = b.clone()
+    if a_v.is_some() && b_v.is_some() {
+        let av = match move a_v { Option.Some(v) => v, Option.None => "" }
+        let bv = match move b_v { Option.Some(v) => v, Option.None => "" }
+        if av == bv { return 1.0 }
+        return 0.0
+    }
+    let x = sync_content_lines(before)
+    let y = sync_content_lines(after)
+    let title_rename = sync_dir_of(from_path) == sync_dir_of(to_path) && sync_named_after_title(to_path, after)
+    if x.len() == 0u64 || y.len() == 0u64 {
+        // Nothing but a title: only a same-folder rename to the new title
+        // counts, and only when the old name was a placeholder or the old
+        // title.
+        if x.len() > 0u64 || y.len() > 2u64 || !title_rename { return 0.0 }
+        let old = sync_stem_of(from_path)
+        if sync_untitled_placeholder(old) || sync_named_after_title(from_path, before) { return 0.6 }
+        return 0.0
+    }
+    // Dice coefficient over the body lines (multiset).
+    let counts = std.Map.new<str, u64>()
+    let i = 0u64
+    while i < x.len() {
+        let l = x[i]
+        let n = match move std.Map.lookup_str(counts, l.clone()) { Option.Some(v) => v, Option.None => 0u64 }
+        std.Map.put(mut counts, l.clone(), n + 1u64)
+        i += 1u64
+    }
+    let common = 0u64
+    let j = 0u64
+    while j < y.len() {
+        let l = y[j]
+        let n = match move std.Map.lookup_str(counts, l.clone()) { Option.Some(v) => v, Option.None => 0u64 }
+        if n > 0u64 { common += 1u64; std.Map.put(mut counts, l.clone(), n - 1u64) }
+        j += 1u64
+    }
+    let total = x.len() + y.len()
+    let dice = (2u64.to_f64() * common.to_f64()) / total.to_f64()
+    let short = if x.len() < y.len() { x.len() } else { y.len() }
+    let need = if short < 3u64 {
+        if title_rename { 0.5 } else { 1.0 }
+    } else {
+        if title_rename { 0.4 } else { 0.6 }
+    }
+    if dice >= need {
+        let bonus = if title_rename { 0.2 } else { 0.0 }
+        let v = std.f64.min(1.0, dice + bonus)
+        return v * 0.95
+    }
+    return 0.0
+}
+
+// ---------------------------------------------------------------------------
+// matchRenames + applyRenames
+// ---------------------------------------------------------------------------
+
+priv fn sync_same_dir(p: SyncRenamePair) -> u64 {
+    if sync_dir_of(p.gone.path) == sync_dir_of(p.added.path) { return 1u64 }
+    return 0u64
+}
+
+/// Best one-to-one pairing of gone notes with notes added on the same side.
+/// `text` gives the content to compare: for a gone path its last synced text
+/// (or the surviving copy), for an added path its new text. A note with two
+/// equally good matches stays unpaired.
+pub fn sync_match_renames(gone: [SyncGone], added: [SyncAdded], text: (str, SyncTextWhich) -> Option<str>) -> Vec<SyncRenamePair> {
+    let scored = Vec.new<SyncRenamePair>()
+    let gi = 0u64
+    while gi < gone.len() {
+        let g = gone[gi].clone()
+        gi += 1u64
+        let before = match move text(g.path.clone(), SyncTextWhich.Gone) {
+            Option.Some(v) => v,
+            Option.None => continue
+        }
+        let ai = 0u64
+        while ai < added.len() {
+            let a = added[ai].clone()
+            ai += 1u64
+            if !sync_side_eq(a.side, g.side) { continue }
+            let after = match move text(a.path.clone(), SyncTextWhich.Added) {
+                Option.Some(v) => v,
+                Option.None => continue
+            }
+            let score = sync_rename_score(g.path.clone(), before.clone(), a.path.clone(), after)
+            if score > 0.0 { scored.push(SyncRenamePair { gone: g.clone(), added: a, score: score }) }
+        }
+    }
+    // Score desc, same-folder desc; the index tiebreak keeps TS's stable order.
+    std.Vec.sort_by(mut scored, |p: SyncRenamePair, q: SyncRenamePair| -> std.Ordering {
+        if p.score < q.score { return std.Ordering.Greater }
+        if p.score > q.score { return std.Ordering.Less }
+        let pd = sync_same_dir(p)
+        let qd = sync_same_dir(q)
+        if pd < qd { return std.Ordering.Greater }
+        if pd > qd { return std.Ordering.Less }
+        return std.Ordering.Equal
+    })
+    let out = Vec.new<SyncRenamePair>()
+    let used_g = Vec.new<str>()
+    let used_a = Vec.new<str>()
+    let pi = 0u64
+    while pi < scored.len() {
+        let p = scored[pi].clone()
+        pi += 1u64
+        if used_g.contains(p.gone.path.clone()) || used_a.contains(p.added.path.clone()) { continue }
+        // Two equally good matches (same score AND same folder direction,
+        // sharing one side) stay unpaired.
+        let tie = false
+        let qi = 0u64
+        while qi < scored.len() && !tie {
+            let q = scored[qi]
+            if qi != pi - 1u64 && q.score == p.score && sync_same_dir(q) == sync_same_dir(p) {
+                let branch1 = q.gone.path == p.gone.path && !used_a.contains(q.added.path.clone())
+                let branch2 = q.added.path == p.added.path && !used_g.contains(q.gone.path.clone())
+                if branch1 || branch2 { tie = true }
+            }
+            qi += 1u64
+        }
+        used_g.push(p.gone.path.clone())
+        used_a.push(p.added.path.clone())
+        if !tie { out.push(p) }
+    }
+    return out
+}
+
+/// Rewrite a plan so each pair is a move plus whatever content change is left:
+///
+/// - Mac renamed X→Y, phone untouched:  moveLocal X→Y + pull Y
+/// - Mac renamed X→Y, phone edited X:   moveLocal X→Y + merge Y
+/// - phone renamed X→Y, Mac untouched:  moveRemote X→Y + push Y
+/// - phone renamed X→Y, Mac edited X:   moveRemote X→Y + merge Y
+///
+/// Moves go first so the write/merge that follows lands on the moved file.
+pub fn sync_apply_renames(ops: [SyncOp], pairs: [SyncRenamePair], local: std.Map<str, SyncEntry>, remote: std.Map<str, SyncEntry>, base: std.Map<str, str>) -> Vec<SyncOp> {
+    if pairs.len() == 0u64 {
+        let out = Vec.new<SyncOp>()
+        sync_push_view(mut out, ops)
+        return out
+    }
+    let drop = Vec.new<str>()
+    let moves = Vec.new<SyncOp>()
+    let after = Vec.new<SyncOp>()
+    let pi = 0u64
+    while pi < pairs.len() {
+        let pair = pairs[pi].clone()
+        pi += 1u64
+        let g = pair.gone
+        let a = pair.added
+        drop.push(g.path.clone())
+        drop.push(a.path.clone())
+        let b = base.lookup_str(g.path.clone())
+        if sync_side_eq(g.side, SyncSide.Remote) {
+            // The Mac renamed it.
+            moves.push(SyncOp.MoveLocal { from: g.path.clone(), to: a.path.clone() })
+            if !g.edited {
+                after.push(SyncOp.Pull { path: a.path.clone(), hash: a.hash.clone() })
+            } else {
+                let lh = match move local.lookup_str(g.path.clone()) { Option.Some(e) => e.hash, Option.None => "" }
+                after.push(SyncOp.Merge { path: a.path.clone(), kind: SyncMergeKind.Note, local: lh, remote: a.hash.clone(), base: b, local_from: Option.Some(g.path.clone()), remote_from: Option.None })
+            }
+        } else {
+            // The phone renamed it.
+            moves.push(SyncOp.MoveRemote { from: g.path.clone(), to: a.path.clone() })
+            if !g.edited {
+                after.push(SyncOp.Push { path: a.path.clone(), hash: a.hash.clone() })
+            } else {
+                let rh = match move remote.lookup_str(g.path.clone()) { Option.Some(e) => e.hash, Option.None => "" }
+                after.push(SyncOp.Merge { path: a.path.clone(), kind: SyncMergeKind.Note, local: a.hash.clone(), remote: rh, base: b, local_from: Option.None, remote_from: Option.Some(g.path) })
+            }
+        }
+    }
+    let out = moves
+    let ri = 0u64
+    while ri < ops.len() {
+        let o = ops[ri].clone()
+        ri += 1u64
+        let o_path: Option<str> = match move o.clone() {
+            SyncOp.Pull { path, .. } => Option.Some(path),
+            SyncOp.Push { path, .. } => Option.Some(path),
+            SyncOp.DeleteLocal { path } => Option.Some(path),
+            SyncOp.DeleteRemote { path } => Option.Some(path),
+            SyncOp.Merge { path, .. } => Option.Some(path),
+            _ => Option.None
+        }
+        let keep = match move o_path {
+            Option.Some(p) => !drop.contains(p),
+            Option.None => true
+        }
+        if keep { out.push(o) }
+    }
+    let mi = 0u64
+    while mi < after.len() { out.push(after[mi].clone()); mi += 1u64 }
+    return out
+}
