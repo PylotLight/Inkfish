@@ -1,0 +1,21 @@
+Package {
+    name: "inkfish_mac"
+    version: "0.1.0"
+    entry: "inkfish_mac.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.doc", source: .Blood }
+        Dep { name: "ui.authority", source: .Blood }
+        Dep { name: "inkfish_core", source: .Path { path: "../../core" } }
+        Dep { name: "fishkit_ui", source: .Path { path: "../../vendor/fishkit-ui" }, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["inkfish_*"]
+        macos: Link {
+            c_sources: ["panel.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit"]
+        }
+    }
+}

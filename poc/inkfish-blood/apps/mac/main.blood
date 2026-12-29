@@ -1,0 +1,846 @@
+/// Inkfish Mac workbench — the L1 slice (INKFISH_LIVE_WORKBENCH.md §5): three real
+/// modes (Notes / Live / Scratch) over ONE shared document registry, per-mode tab
+/// groups, a command palette, real Open / Save / Save As, and a mode switch that
+/// preserves every layout. One native window.
+///
+/// The app is the editor's SOLE writer: the L0 editor-spike verdict (EDITOR_SPIKE.md)
+/// established that `ui.SharedDocument` commits only through `Scene.edit_document` /
+/// `Scene.mark_document`, so keystrokes are translated here into addressed `Edit`s and
+/// committed through the registry's book. The book stays authoritative (one undo, two
+/// views); the rendered field text is read back out of the scene's `Decl` for save.
+namespace inkfish_mac
+
+// ---------------------------------------------------------------------------
+// Native file panels (NSOpenPanel / NSSavePanel — see panel.m)
+// ---------------------------------------------------------------------------
+
+extern service Panels {
+    fn open_file(dir: [u8], mut dst: [u8]) -> u64 = "inkfish_open_file"
+    fn save_file(dir: [u8], name: [u8], mut dst: [u8]) -> u64 = "inkfish_save_file"
+    fn open_folder(dir: [u8], mut dst: [u8]) -> u64 = "inkfish_open_folder"
+}
+
+priv const WIN: u64 = 1u64
+priv const CAP: u64 = 256u64
+priv const PANEL_BUF: u64 = 2048u64
+
+priv const WELCOME: str = "Welcome to Inkfish\n\nThis is a Scratch buffer — no path, nothing saved implicitly.\n\n- Cmd+O opens a file, Cmd+Shift+S saves it under a new name.\n- Cmd+1 / Cmd+2 / Cmd+3 switch Notes / Live / Scratch; tabs and dirty text survive.\n- Type here: every keystroke commits to the shared document (one undo stack).\n"
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+enum Msg {
+    ModeNotes
+    ModeLive
+    ModeScratch
+    OpenPalette
+    ClosePalette
+    PaletteRun { ix: u64 }
+    SelectTab { doc: u64 }
+    CloseTab { doc: u64 }
+    OpenFile
+    Save
+    SaveAs
+    NewScratch
+    OpenFolder
+    TogglePreview
+    EditorText { text: str }
+    EditorCompose { text: str }
+    EditorBackspace
+    EditorDelete
+    EditorMoveLeft
+    EditorMoveRight
+    EditorHome
+    EditorEnd
+    EditorUndo
+    EditorRedo
+    EditorSelectAll
+    Noop
+}
+
+// ---------------------------------------------------------------------------
+// App state
+// ---------------------------------------------------------------------------
+
+struct AppState {
+    reg: inkfish_core.DocumentRegistry
+    session: inkfish_core.SessionState
+    cmds: inkfish_core.CommandRegistry
+    host: u64
+    /// doc id -> the view pane mounted for it (one rendered editor per doc).
+    panes: Vec<(u64, ui.authority.Owner)>
+    active_pane: ui.authority.Owner
+    /// Which doc `active_pane` belongs to; 0 = no pane mounted.
+    active_pane_doc: u64
+    next_pane: u64
+    palette_open: bool
+    palette_ix: u64
+    status: str
+    /// Messages queued by `ui.App.on` (pure), applied by `drain_route_msgs`.
+    route_msgs: Vec<Msg>
+    /// Initial directory for the file panels.
+    panel_dir: str
+}
+
+pub fn AppState.new(host: u64) -> AppState {
+    let s = AppState {
+        reg: inkfish_core.DocumentRegistry.new()
+        session: inkfish_core.SessionState.new()
+        cmds: inkfish_core.CommandRegistry.default()
+        host
+        panes: Vec.new<(u64, ui.authority.Owner)>()
+        active_pane: ui.authority.Owner { key: 0u64, gen: 0u64 }
+        active_pane_doc: 0u64
+        next_pane: 1u64
+        palette_open: false
+        palette_ix: 0u64
+        status: ""
+        route_msgs: Vec.new<Msg>()
+        panel_dir: ""
+    }
+    // Seed one scratch buffer so the window opens with real content to edit.
+    let id = s.reg.open_scratch(WELCOME.clone())
+    s.session.notes.tab_ids.push(id)
+    s.session.notes.active = id
+    s.status = "Scratch buffer — type to edit, Cmd+Shift+S to save."
+    return s
+}
+
+// ---------------------------------------------------------------------------
+// Layout / registry helpers
+// ---------------------------------------------------------------------------
+
+priv fn active_doc(s: AppState) -> u64 {
+    let layout = inkfish_core.SessionState.layout(s.session, s.session.mode)
+    return layout.active
+}
+
+priv fn rec_index(s: AppState, doc: u64) -> u64 {
+    return s.reg.index_of(doc)
+}
+
+priv fn doc_title(rec: inkfish_core.DocumentRecord) -> str {
+    let path = rec.identity.path
+    if path.is_empty() { return "Untitled" }
+    let base = std.path.file_name(path) catch { std.NotFound => "" }
+    if base.is_empty() { return path.clone() }
+    return base
+}
+
+/// The active mode's tab list, for membership checks.
+priv fn has_tab(s: AppState, doc: u64) -> bool {
+    let layout = inkfish_core.SessionState.layout(s.session, s.session.mode)
+    for id in layout.tab_ids {
+        if id == doc { return true }
+    }
+    return false
+}
+
+priv fn tab_add(mut tabs: Vec<u64>, doc: u64) {
+    let n = tabs.len()
+    for i in 0..n {
+        if tabs[i] == doc { return }
+    }
+    tabs.push(doc)
+}
+
+priv fn tab_remove(mut tabs: Vec<u64>, doc: u64) {
+    let n = tabs.len()
+    let kept = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        if tabs[i] != doc { kept.push(tabs[i]) }
+    }
+    tabs.clear()
+    let m = kept.len()
+    for i in 0..m { tabs.push(kept[i]) }
+}
+
+/// Activate `doc` in the current mode: add it to the mode's tab group and make it
+/// the active document. The buffer itself lives in the shared registry.
+priv fn activate_doc(mut s: AppState, doc: u64) {
+    if doc == 0u64 { return }
+    match s.session.mode {
+        .Notes => tab_add(mut s.session.notes.tab_ids, doc)
+        .Live => tab_add(mut s.session.live.tab_ids, doc)
+        .Scratch => tab_add(mut s.session.scratch.tab_ids, doc)
+    }
+    match s.session.mode {
+        .Notes => s.session.notes.active = doc
+        .Live => s.session.live.active = doc
+        .Scratch => s.session.scratch.active = doc
+    }
+}
+
+/// Mount (or reuse) the rendered view pane for the active document. Called after
+/// every layout change and once before the first frame, so `draw_editor` always has
+/// a live pane to bind.
+priv fn ensure_active_pane(mut s: AppState) {
+    let doc = active_doc(s)
+    if doc == 0u64 {
+        s.active_pane_doc = 0u64
+        return
+    }
+    let i = rec_index(s, doc)
+    if i == std.u64.MAX {
+        s.active_pane_doc = 0u64
+        return
+    }
+    if s.active_pane_doc == doc && s.reg.records[i].book.pane_live(s.active_pane) {
+        return
+    }
+    // Reuse a cached live pane for this doc if one exists.
+    let cached = s.panes.len()
+    for k in 0..cached {
+        let (d, owner) = s.panes[k]
+        if d == doc && s.reg.records[i].book.pane_live(owner) {
+            s.active_pane = owner
+            s.active_pane_doc = doc
+            return
+        }
+    }
+    let key = ui.key("view-${s.next_pane}")
+    s.next_pane += 1u64
+    let mounted = s.reg.mount_view(doc, key, WIN)
+    if mounted is .Some(owner) {
+        s.panes.push((doc, owner))
+        s.active_pane = owner
+        s.active_pane_doc = doc
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Editor field plumbing — the app is the writer (spike verdict)
+// ---------------------------------------------------------------------------
+
+/// The editor field's id: the key path of the `editor_in` node in `workbench_draw`.
+priv fn editor_field() -> ui.Id {
+    return ui.key("root").child("body").child("editor_slot").child("doc")
+}
+
+/// Read the rendered field's text back out of the committed `Decl`. `SharedDocument`
+/// exposes no public text accessor at 0.0.26, so the scene's declaration is the read
+/// path (the field is re-declared from `book.doc.text()` on every draw).
+priv fn read_field_text<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> str {
+    let decl = w.slab.v.decl
+    let span = ui.engine.field_text_span(decl, field)
+    if span is .None { return "" }
+    let .Some((at, len)) = span else { return "" }
+    let bytes: [u8] = w.slab.v.decl.bytes.view_of()
+    let start = at.to_u64()
+    let end = start + len.to_u64()
+    if end > bytes.len() { return "" }
+    return std.text.from_utf8_lossy(bytes[start..end])
+}
+
+priv fn editor_mask() -> ui.InputMask {
+    return ui.InputMask.of(.Text).with(.Composing).with(.Key)
+}
+
+priv fn editor_key_msg(key: ui.KeyIn) -> ui.Reply<Msg> {
+    match key {
+        .Backspace => .Send(.EditorBackspace)
+        .Delete => .Send(.EditorDelete)
+        .Left => .Send(.EditorMoveLeft)
+        .Right => .Send(.EditorMoveRight)
+        .Home => .Send(.EditorHome)
+        .End => .Send(.EditorEnd)
+        _ => .Pass
+    }
+}
+
+priv fn editor_input_reply(ev: ui.InputEvent) -> ui.Reply<Msg> {
+    match ev.kind {
+        ui.InputKind.Text { text } => .Send(.EditorText { text: text.clone() })
+        ui.InputKind.Composing { text, .. } => .Send(.EditorCompose { text: text.clone() })
+        ui.InputKind.Key { key, .. } => editor_key_msg(key)
+        _ => .Pass
+    }
+}
+
+/// The active doc's live pane session, or `.None` when nothing is editable.
+priv fn active_session(s: AppState) -> Option<ui.doc.EditorSession<ui.authority.Owner>> {
+    let doc = active_doc(s)
+    if doc == 0u64 { return .None }
+    let i = rec_index(s, doc)
+    if i == std.u64.MAX { return .None }
+    if !s.reg.records[i].book.pane_live(s.active_pane) { return .None }
+    return s.reg.records[i].book.session(s.active_pane)
+}
+
+/// Commit one addressed edit to the active doc's book and reposition the pane.
+priv fn editor_apply(mut s: AppState, mut scene: ui.Scene<Msg>, edit: ui.doc.Edit,
+    new_sel: ui.doc.Selection) {
+    let doc = active_doc(s)
+    if doc == 0u64 { return }
+    let i = rec_index(s, doc)
+    if i == std.u64.MAX { return }
+    if !s.reg.records[i].book.pane_live(s.active_pane) { return }
+    let psess = active_session(s)
+    if psess is .None { return }
+    let .Some(psess2) = psess else { return }
+    let rev = psess2.rev
+    let scroll = psess2.scroll_y
+    let result = scene.edit_document(mut s.reg.records[i].book, editor_field(), rev, edit)
+    if result is .Some(delta) {
+        let _ = s.reg.position(doc, s.active_pane, delta.rev, new_sel, scroll)
+    }
+}
+
+/// Insert `text` at the caret (typing / IME commit / paste).
+priv fn editor_insert(mut s: AppState, mut scene: ui.Scene<Msg>, text: str) {
+    let psess = active_session(s)
+    if psess is .None { return }
+    let .Some(p) = psess else { return }
+    let at = p.selection.caret
+    let caret_after = at + std.bytes.of_str(text).len()
+    let edit = ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: at, caret: at }, text: text.clone() }
+    editor_apply(mut s, mut scene, edit, ui.doc.Selection { anchor: caret_after, caret: caret_after })
+}
+
+priv fn editor_backspace(mut s: AppState, mut scene: ui.Scene<Msg>) {
+    let psess = active_session(s)
+    if psess is .None { return }
+    let .Some(p) = psess else { return }
+    let sel = p.selection
+    if sel.anchor != sel.caret {
+        let lo = if sel.anchor < sel.caret { sel.anchor } else { sel.caret }
+        editor_apply(mut s, mut scene,
+            ui.doc.Edit.Replace { selection: sel, text: "" },
+            ui.doc.Selection { anchor: lo, caret: lo })
+        return
+    }
+    let caret = sel.caret
+    if caret == 0u64 { return }
+    editor_apply(mut s, mut scene,
+        ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: caret - 1u64, caret }, text: "" },
+        ui.doc.Selection { anchor: caret - 1u64, caret: caret - 1u64 })
+}
+
+priv fn editor_delete(mut s: AppState, mut scene: ui.Scene<Msg>) {
+    let psess = active_session(s)
+    if psess is .None { return }
+    let .Some(p) = psess else { return }
+    let sel = p.selection
+    if sel.anchor != sel.caret {
+        let lo = if sel.anchor < sel.caret { sel.anchor } else { sel.caret }
+        editor_apply(mut s, mut scene,
+            ui.doc.Edit.Replace { selection: sel, text: "" },
+            ui.doc.Selection { anchor: lo, caret: lo })
+        return
+    }
+    let caret = sel.caret
+    let text = read_field_text(scene, editor_field())
+    if caret >= std.bytes.of_str(text).len() { return }
+    editor_apply(mut s, mut scene,
+        ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: caret, caret: caret + 1u64 }, text: "" },
+        ui.doc.Selection { anchor: caret, caret })
+}
+
+priv fn editor_move(mut s: AppState, mut scene: ui.Scene<Msg>, dir: u8) {
+    let psess = active_session(s)
+    if psess is .None { return }
+    let .Some(p) = psess else { return }
+    let rev = p.rev
+    let scroll = p.scroll_y
+    let text = read_field_text(scene, editor_field())
+    let bytes: [u8] = std.bytes.of_str(text)
+    let total = bytes.len()
+    let caret = p.selection.caret
+    let target = caret
+    if dir == 0u8 { // left
+        target = if caret > 0u64 { caret - 1u64 } else { 0u64 }
+    } else if dir == 1u8 { // right
+        target = if caret < total { caret + 1u64 } else { total }
+    } else if dir == 2u8 { // home (line start)
+        target = caret
+        while target > 0u64 {
+            let prev = ui.edit_step(bytes, 0u64, total, target, false, .Grapheme)
+            if prev == target { break }
+            if bytes[prev] == 10u8 { break }
+            target = prev
+        }
+    } else if dir == 3u8 { // end (line end)
+        target = caret
+        while target < total {
+            let next = ui.edit_step(bytes, 0u64, total, target, true, .Grapheme)
+            if next == target { break }
+            if next < total && bytes[next] == 10u8 { break }
+            target = next
+        }
+    }
+    let _ = s.reg.position(active_doc(s), s.active_pane, rev,
+        ui.doc.Selection { anchor: target, caret: target }, scroll)
+}
+
+// ---------------------------------------------------------------------------
+// File actions
+// ---------------------------------------------------------------------------
+
+priv fn panel_open_file(dir: str) -> str needs { Panels } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    let d = std.bytes.of_str(dir)
+    let n = Panels.open_file(d.view_of(), mut buf)
+    if n == 0u64 { return "" }
+    return std.text.from_utf8_lossy(buf[0..n])
+}
+
+priv fn panel_save_file(dir: str, name: str) -> str needs { Panels } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    let d = std.bytes.of_str(dir)
+    let nm = std.bytes.of_str(name)
+    let n = Panels.save_file(d.view_of(), nm.view_of(), mut buf)
+    if n == 0u64 { return "" }
+    return std.text.from_utf8_lossy(buf[0..n])
+}
+
+priv fn panel_open_folder(dir: str) -> str needs { Panels } {
+    let buf: [u8; 2048] = [0u8; 2048]
+    let d = std.bytes.of_str(dir)
+    let n = Panels.open_folder(d.view_of(), mut buf)
+    if n == 0u64 { return "" }
+    return std.text.from_utf8_lossy(buf[0..n])
+}
+
+/// Open a file: read it, classify it against the vault/workspace, dedup into the
+/// registry, and activate it in the current mode.
+priv fn open_path(mut s: AppState, path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError => ""
+        std.Malformed => ""
+    }
+    let kind = inkfish_core.classify(path, s.session.vault_roots, s.session.workspace)
+    let existing = s.reg.find(path)
+    let id = if existing is .Some(e) {
+        e
+    } else {
+        let ident = inkfish_core.FileIdentity { path: path.clone(), kind }
+        s.reg.open(ident, text, false, "")
+    }
+    activate_doc(mut s, id)
+    s.status = "Opened ${path}"
+}
+
+/// Save the active doc to its path (or Save As when pathless / refused).
+priv fn save_active(mut s: AppState, mut scene: ui.Scene<Msg>, as_new: bool) needs { Panels, std.sys.Fs } {
+    let doc = active_doc(s)
+    if doc == 0u64 {
+        s.status = "Nothing to save."
+        return
+    }
+    let i = rec_index(s, doc)
+    if i == std.u64.MAX { return }
+    let text = read_field_text(scene, editor_field())
+    let cur_rev = s.reg.revision(doc)
+    let path = if as_new {
+        let name = doc_title(s.reg.records[i])
+        let picked = panel_save_file(s.panel_dir, name)
+        if picked.is_empty() { return }
+        picked
+    } else {
+        let existing = s.reg.records[i].identity.path
+        if existing.is_empty() {
+            let name = doc_title(s.reg.records[i])
+            let picked = panel_save_file(s.panel_dir, name)
+            if picked.is_empty() { return }
+            picked
+        } else {
+            existing.clone()
+        }
+    }
+    // (Re)record the path so a scratch Save As becomes a real file, then write.
+    let written = inkfish_core.write_file_atomic(path, text)
+    if written is .None {
+        s.status = "Write failed: ${path}"
+        return
+    }
+    let new_fp = written ?? 0u64
+    if as_new || s.reg.records[i].identity.path.is_empty() {
+        let kind = inkfish_core.classify(path, s.session.vault_roots, s.session.workspace)
+        // Re-open under the new path if the record was pathless: replace identity.
+        s.reg.records[i].identity = inkfish_core.FileIdentity { path: path.clone(), kind }
+    }
+    s.reg.mark_saved(doc, cur_rev, new_fp)
+    s.reg.set_fingerprint(doc, new_fp)
+    s.status = "Saved ${path}"
+}
+
+// ---------------------------------------------------------------------------
+// Message handling (effects live here; `ui.App.on` only queues)
+// ---------------------------------------------------------------------------
+
+priv fn handle(mut s: AppState, move msg: Msg, mut scene: ui.Scene<Msg>) needs { Panels, std.sys.Fs } {
+    match msg {
+        .ModeNotes => s.session.mode = .Notes
+        .ModeLive => s.session.mode = .Live
+        .ModeScratch => s.session.mode = .Scratch
+        .OpenPalette => {
+            s.palette_open = true
+            s.palette_ix = 0u64
+        }
+        .ClosePalette => s.palette_open = false
+        .PaletteRun { ix } => {
+            s.palette_open = false
+            run_command(mut s, mut scene, ix)
+        }
+        .SelectTab { doc } => {
+            match s.session.mode {
+                .Notes => s.session.notes.active = doc
+                .Live => s.session.live.active = doc
+                .Scratch => s.session.scratch.active = doc
+            }
+        }
+        .CloseTab { doc } => {
+            match s.session.mode {
+                .Notes => tab_remove(mut s.session.notes.tab_ids, doc)
+                .Live => tab_remove(mut s.session.live.tab_ids, doc)
+                .Scratch => tab_remove(mut s.session.scratch.tab_ids, doc)
+            }
+            let layout = inkfish_core.SessionState.layout(s.session, s.session.mode)
+            if layout.active == doc {
+                let next = if layout.tab_ids.len() > 0u64 { layout.tab_ids[0] } else { 0u64 }
+                match s.session.mode {
+                    .Notes => s.session.notes.active = next
+                    .Live => s.session.live.active = next
+                    .Scratch => s.session.scratch.active = next
+                }
+            }
+        }
+        .OpenFile => {
+            let picked = panel_open_file(s.panel_dir)
+            if !picked.is_empty() { open_path(mut s, picked) }
+        }
+        .Save => save_active(mut s, mut scene, false)
+        .SaveAs => save_active(mut s, mut scene, true)
+        .NewScratch => {
+            let id = s.reg.open_scratch("")
+            activate_doc(mut s, id)
+            s.status = "New scratch buffer."
+        }
+        .OpenFolder => {
+            let picked = panel_open_folder(s.panel_dir)
+            if !picked.is_empty() {
+                s.session.workspace = picked.clone()
+                s.session.trust(picked)
+                s.status = "Workspace: ${picked}"
+                s.panel_dir = picked
+            }
+        }
+        .TogglePreview => {
+            match s.session.mode {
+                .Notes => s.session.notes.split_preview = !s.session.notes.split_preview
+                .Live => s.session.live.split_preview = !s.session.live.split_preview
+                .Scratch => s.session.scratch.split_preview = !s.session.scratch.split_preview
+            }
+        }
+        .EditorText { text } => editor_insert(mut s, mut scene, text)
+        .EditorCompose { text } => editor_insert(mut s, mut scene, text)
+        .EditorBackspace => editor_backspace(mut s, mut scene)
+        .EditorDelete => editor_delete(mut s, mut scene)
+        .EditorMoveLeft => editor_move(mut s, mut scene, 0u8)
+        .EditorMoveRight => editor_move(mut s, mut scene, 1u8)
+        .EditorHome => editor_move(mut s, mut scene, 2u8)
+        .EditorEnd => editor_move(mut s, mut scene, 3u8)
+        .EditorUndo => {
+            let psess = active_session(s)
+            if psess is .Some(p) {
+                editor_apply(mut s, mut scene, ui.doc.Edit.Undo,
+                    ui.doc.Selection { anchor: p.selection.caret, caret: p.selection.caret })
+            }
+        }
+        .EditorRedo => {
+            let psess = active_session(s)
+            if psess is .Some(p) {
+                editor_apply(mut s, mut scene, ui.doc.Edit.Redo,
+                    ui.doc.Selection { anchor: p.selection.caret, caret: p.selection.caret })
+            }
+        }
+        .EditorSelectAll => {
+            let text = read_field_text(scene, editor_field())
+            let n = std.bytes.of_str(text).len()
+            let _ = s.reg.position(active_doc(s), s.active_pane, active_rev(s),
+                ui.doc.Selection { anchor: 0u64, caret: n }, active_scroll(s))
+        }
+        .Noop => ()
+    }
+}
+
+priv fn active_rev(s: AppState) -> u64 {
+    let psess = active_session(s)
+    if psess is .Some(p) { return p.rev }
+    return 0u64
+}
+
+priv fn active_scroll(s: AppState) -> f32 {
+    let psess = active_session(s)
+    if psess is .Some(p) { return p.scroll_y }
+    return 0.0
+}
+
+/// Run the palette command at `ix` (index into the mode's visible commands).
+priv fn run_command(mut s: AppState, mut scene: ui.Scene<Msg>, ix: u64) needs { Panels, std.sys.Fs } {
+    let visible = s.cmds.visible(s.session.mode)
+    if ix >= visible.len() { return }
+    let id = visible[ix].id
+    if id == "file.open" {
+        let picked = panel_open_file(s.panel_dir)
+        if !picked.is_empty() { open_path(mut s, picked) }
+    } else if id == "file.save" {
+        save_active(mut s, mut scene, false)
+    } else if id == "file.save_as" {
+        save_active(mut s, mut scene, true)
+    } else if id == "file.new_scratch" {
+        let nid = s.reg.open_scratch("")
+        activate_doc(mut s, nid)
+        s.status = "New scratch buffer."
+    } else if id == "workspace.open_folder" {
+        let picked = panel_open_folder(s.panel_dir)
+        if !picked.is_empty() {
+            s.session.workspace = picked.clone()
+            s.session.trust(picked)
+            s.status = "Workspace: ${picked}"
+            s.panel_dir = picked
+        }
+    } else if id == "mode.notes" {
+        s.session.mode = .Notes
+    } else if id == "mode.live" {
+        s.session.mode = .Live
+    } else if id == "mode.scratch" {
+        s.session.mode = .Scratch
+    } else if id == "view.preview" {
+        match s.session.mode {
+            .Notes => s.session.notes.split_preview = !s.session.notes.split_preview
+            .Live => s.session.live.split_preview = !s.session.live.split_preview
+            .Scratch => s.session.scratch.split_preview = !s.session.scratch.split_preview
+        }
+    } else if id == "tab.close" {
+        let doc = active_doc(s)
+        match s.session.mode {
+            .Notes => tab_remove(mut s.session.notes.tab_ids, doc)
+            .Live => tab_remove(mut s.session.live.tab_ids, doc)
+            .Scratch => tab_remove(mut s.session.scratch.tab_ids, doc)
+        }
+        let layout = inkfish_core.SessionState.layout(s.session, s.session.mode)
+        let next = if layout.tab_ids.len() > 0u64 { layout.tab_ids[0] } else { 0u64 }
+        match s.session.mode {
+            .Notes => s.session.notes.active = next
+            .Live => s.session.live.active = next
+            .Scratch => s.session.scratch.active = next
+        }
+    } else {
+        s.status = "${id} — not wired in L1"
+    }
+}
+
+priv fn drain_route_msgs(mut s: AppState, mut scene: ui.Scene<Msg>) needs { Panels, std.sys.Fs } {
+    let pending = s.route_msgs.clone()
+    s.route_msgs = Vec.new<Msg>()
+    let n = pending.len()
+    for i in 0..n {
+        handle(mut s, pending[i].clone(), mut scene)
+    }
+    ensure_active_pane(mut s)
+}
+
+// ---------------------------------------------------------------------------
+// ui.App
+// ---------------------------------------------------------------------------
+
+impl ui.App<Msg> for AppState {
+    fn draw(s: AppState, mut v: ui.View<Msg>) {
+        workbench_draw(s, mut v)
+    }
+    fn on(mut s: AppState, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        // Trait methods are pure: queue and let drain_route_msgs apply effects.
+        s.route_msgs.push(msg.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The workbench view
+// ---------------------------------------------------------------------------
+
+priv fn theme() -> ui.tokens.Theme { ui.tokens.Theme.Dark }
+
+priv fn workbench_draw(s: AppState, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box.fill()) { mut v =>
+        // Global shortcuts (scope-bound). Letters arrive as Char keys; the mods
+        // carry Cmd/Shift, so the char case reflects the shift state.
+        let cmd = ui.Mods { cmd: true }
+        let cmd_shift = ui.Mods { cmd: true, shift: true }
+        v.key(ui.KeyIn.Char { ch: 'o' }, cmd, .OpenFile)
+        v.key(ui.KeyIn.Char { ch: 's' }, cmd, .Save)
+        v.key(ui.KeyIn.Char { ch: 'S' }, cmd_shift, .SaveAs)
+        v.key(ui.KeyIn.Char { ch: 'z' }, cmd, .EditorUndo)
+        v.key(ui.KeyIn.Char { ch: 'Z' }, cmd_shift, .EditorRedo)
+        v.key(ui.KeyIn.Char { ch: 'a' }, cmd, .EditorSelectAll)
+        v.key(ui.KeyIn.Char { ch: 'n' }, cmd, .NewScratch)
+        v.key(ui.KeyIn.Char { ch: 'P' }, cmd_shift, .OpenPalette)
+        v.key(.Escape, ui.Mods {}, .ClosePalette)
+        v.key(ui.KeyIn.Char { ch: '1' }, cmd, .ModeNotes)
+        v.key(ui.KeyIn.Char { ch: '2' }, cmd, .ModeLive)
+        v.key(ui.KeyIn.Char { ch: '3' }, cmd, .ModeScratch)
+
+        draw_topbar(s, mut v)
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_rail(s, mut v)
+            v.col("editor_slot", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_tabstrip(s, mut v)
+                draw_editor(s, mut v)
+            }
+        }
+        draw_status(s, mut v)
+        draw_palette(s, mut v)
+    }
+}
+
+priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
+    let t = theme()
+    v.row("topbar", ui.Box.row(6.0)) { mut v =>
+        fishkit_ui.segment_text_tab(mut v, "mode_notes", "Notes", s.session.mode is .Notes, t, .ModeNotes)
+        fishkit_ui.segment_text_tab(mut v, "mode_live", "Live", s.session.mode is .Live, t, .ModeLive)
+        fishkit_ui.segment_text_tab(mut v, "mode_scratch", "Scratch", s.session.mode is .Scratch, t, .ModeScratch)
+        v.spacer("tb_spacer", .Fill, .Fixed { pt: 1.0 })
+        v.button("palette_btn", "Commands ⌘⇧P", .OpenPalette)
+    }
+}
+
+priv fn draw_rail(s: AppState, mut v: ui.View<Msg>) {
+    let t = theme()
+    let active = active_doc(s)
+    v.col("rail", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill }) { mut v =>
+        fishkit_ui.section_label(mut v, "rail_head", "Open documents", t)
+        let n = s.reg.records.len()
+        if n == 0u64 {
+            fishkit_ui.body_label(mut v, "rail_empty", "No open documents.", t)
+        }
+        for i in 0..n {
+            let rec = s.reg.records[i]
+            let title = doc_title(rec)
+            let dirty = s.reg.is_dirty(rec.id)
+            let label = if dirty { "${title} •" } else { title }
+            fishkit_ui.list_row(mut v, "rail_${i}", "doc", label, "", rec.id == active, false, false, t,
+                .SelectTab { doc: rec.id })
+        }
+    }
+}
+
+priv fn draw_tabstrip(s: AppState, mut v: ui.View<Msg>) {
+    let t = theme()
+    let layout = inkfish_core.SessionState.layout(s.session, s.session.mode)
+    let n = layout.tab_ids.len()
+    if n == 0u64 { return }
+    v.row("tabstrip", ui.Box.row(4.0)) { mut v =>
+        for i in 0..n {
+            let doc = layout.tab_ids[i]
+            let idx = s.reg.index_of(doc)
+            let title = if idx != std.u64.MAX { doc_title(s.reg.records[idx]) } else { "Untitled" }
+            let dirty = idx != std.u64.MAX && s.reg.is_dirty(doc)
+            let label = if dirty { "${title} •" } else { title }
+            let active = doc == layout.active
+            fishkit_ui.segment_text_tab(mut v, "tab_${i}", label, active, t, .SelectTab { doc })
+            fishkit_ui.symbol_button(mut v, "tab_close_${i}", "x", "Close", .Muted, false, t, .CloseTab { doc })
+        }
+    }
+}
+
+priv fn draw_editor(s: AppState, mut v: ui.View<Msg>) {
+    let doc = active_doc(s)
+    let i = if doc != 0u64 { rec_index(s, doc) } else { std.u64.MAX }
+    if i == std.u64.MAX || !s.reg.records[i].book.pane_live(s.active_pane) || s.active_pane_doc != doc {
+        let t = theme()
+        v.col("editor_empty", ui.Box.fill()) { mut v =>
+            fishkit_ui.body_label(mut v, "editor_hint",
+                "No document open. Open a file (⌘O), a folder, or create a scratch buffer (⌘N).", t)
+        }
+        return
+    }
+    let rec = s.reg.records[i]
+    let title = doc_title(rec)
+    v.editor_in("doc", title, .Fill, .Fill, ui.Font.body(), s.reg.records[i].book, s.active_pane)
+    v.on_input_masked(editor_mask(), { move ev => editor_input_reply(ev) })
+}
+
+priv fn draw_status(s: AppState, mut v: ui.View<Msg>) {
+    let t = theme()
+    let doc = active_doc(s)
+    let i = if doc != 0u64 { rec_index(s, doc) } else { std.u64.MAX }
+    let path = if i != std.u64.MAX { s.reg.records[i].identity.path } else { "" }
+    let dirty = i != std.u64.MAX && s.reg.is_dirty(doc)
+    let rev = if i != std.u64.MAX { s.reg.revision(doc) } else { 0u64 }
+    let mode_name = match s.session.mode {
+        .Notes => "Notes"
+        .Live => "Live"
+        .Scratch => "Scratch"
+    }
+    let where_str = if path.is_empty() { "unsaved" } else { path }
+    let detail = "${mode_name} · ${where_str} · rev ${rev}${dirty_mark(dirty)}"
+    v.row("statusbar", ui.Box.row(6.0)) { mut v =>
+        fishkit_ui.body_label(mut v, "status_mode", detail, t)
+        v.spacer("st_spacer", .Fill, .Fixed { pt: 1.0 })
+        fishkit_ui.body_label(mut v, "status_msg", s.status, t)
+    }
+}
+
+priv fn dirty_mark(dirty: bool) -> str {
+    if dirty { " · edited" } else { "" }
+}
+
+priv fn draw_palette(s: AppState, mut v: ui.View<Msg>) {
+    let t = theme()
+    ui.kit.dialog(mut v, "palette", s.palette_open, "Commands", t, .ClosePalette) { mut v =>
+        let visible = s.cmds.visible(s.session.mode)
+        let n = visible.len()
+        if n == 0u64 {
+            fishkit_ui.body_label(mut v, "pal_empty", "No commands in this mode.", t)
+        }
+        for i in 0..n {
+            let cmd = visible[i]
+            let label = if cmd.shortcut.len() > 0u64 { "${cmd.title}   ${cmd.shortcut}" } else { cmd.title }
+            fishkit_ui.list_row(mut v, "pal_${i}", "sparkle", label, "", s.palette_ix == i, false, false, t,
+                .PaletteRun { ix: i })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point + window loop
+// ---------------------------------------------------------------------------
+
+pub fn main() -> u8 fails { std.NotFound } {
+    provide { ui.WindowHost, Panels, std.sys.Host } {
+        let vw = 1180.0f32
+        let vh = 760.0f32
+        let sh = ui.Window.open(vw, vh, "Inkfish", theme(), .Standard { tabbed: false })
+        if !sh.is_open() { return 2u8 }
+        let _ = sh.set_min_size(860.0, 540.0)
+        let host = sh.host_handle()
+        let s = AppState.new(host)
+        ensure_active_pane(mut s)
+        let scene = ui.Scene.open_in<Msg>(WIN, CAP, vw, vh)
+
+        // First frame before the event loop.
+        let first = scene.step_host_with(s, mut sh, workbench_draw)
+        let _ = sh.present(mut scene, first, scene.wants_frame())
+
+        let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let evs: [ui.engine.HostEvent; 32] = [empty_ev; 32]
+        loop {
+            if scene.quit || !sh.is_open() { break }
+            let n = sh.poll_window(16u64, mut evs, mut scene, ui.OutlineText {})
+            let alive = true
+            for i in 0..n {
+                alive = sh.route_event(evs[i], mut scene, mut s)
+                if !alive { break }
+            }
+            if !alive { break }
+            drain_route_msgs(mut s, mut scene)
+            let kind = scene.step_host_with(s, mut sh, workbench_draw)
+            let active = scene.wants_frame()
+            let _ = sh.present(mut scene, kind, active)
+        }
+        sh.close()
+        return 0u8
+    }
+}

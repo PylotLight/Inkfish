@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "vendor/fishkit-ui", "spike"]
+    members: ["core", "vendor/fishkit-ui", "spike", "apps/mac"]
     toolchain: "0.0.26"
 }

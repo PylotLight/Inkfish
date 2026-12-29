@@ -135,3 +135,87 @@ are skipped, the checkpoint (`state.saveBase`) runs for whatever landed (an
 interrupted run is exactly the case the checkpoint exists for), and the first
 error is rethrown afterwards. `runSync` now settles with no engine I/O in flight.
 Full suite: **1296/1296 on both bun 1.4.4 and 1.5.0** (was 1294/1295 + 1 fail).
+
+## L1 — Mac workbench (`apps/mac`) — 30 December 2026
+
+Branch `feat/blood-live-workbench`. The L1 slice of `docs/INKFISH_LIVE_WORKBENCH.md`
+§5: one native macOS window combining **Notes / Live / Scratch** over the shared
+document registry, with per-mode tab groups, a command palette, real Open / Save /
+Save As, and a mode switch that preserves every layout. Built on the L1 core
+(`inkfish_core` registry / storage / session / commands, commit `84b062a`) and the
+L0 editor verdict ([EDITOR_SPIKE.md](EDITOR_SPIKE.md): **adopt the Blood editor**).
+Toolchain unchanged from the re-pin above: **Blood 0.0.26** (#26b18274, release
+`5e39bf1d`), arm64 macOS 27.3.1, CLT SDK 27.3, clang 21.0.0; bun 1.4.4 (pinned) /
+1.5.0 for the TS oracle.
+
+### The editor commit path — resolved
+
+The spike and the 0.0.26 sources settle how a `View.editor_in` MultiLine field
+commits: the engine routes **no** text into it. `begin_edit_field` rejects
+`.MultiLine`; `field_commit` / `field_preedit` / `place_field_focus` / `own_edit`
+are all gated on `focused_single_field` (SingleLine only); and `SharedDocument`
+exposes no public text/rev accessor. So **the app is the sole writer**: keystrokes
+are translated into addressed `ui.doc.Edit`s and committed through
+`Scene.edit_document` (the sole writer of the text + undo stack, remapping every
+pane), with `Scene.mark_document` / `reconcile_document` reserved for IME. The
+rendered field text is read back out of the scene's committed `Decl`
+(`ui.engine.field_text_span` + `decl.bytes`) for save — the Decl/a11y read path the
+spike flagged as the interim accessor. Pinned by
+`core/typecommit_tests.blood` (*"editor_in does not auto-commit; the app commits
+via edit_document"*).
+
+### What ships
+
+| File | Role |
+| ---- | ---- |
+| `apps/mac/package.blood` | `inkfish_mac` entry; deps `ui` / `ui.tokens` / `ui.doc` / `ui.authority` + `inkfish_core` and vendored `fishkit_ui` by path; `ffi` links `panel.m` (AppKit) |
+| `apps/mac/panel.m` | NSOpenPanel / NSSavePanel bridges (`inkfish_open_file` / `inkfish_save_file` / `inkfish_open_folder`), UTF-8-in / `[u8]`-out per Surffish `PageHost.m`'s `fishCopyUTF8` convention |
+| `apps/mac/main.blood` | `AppState` (registry + session + command registry + a doc→pane cache), `Msg`, `impl ui.App<Msg>` (pure `on` queues; `drain_route_msgs` applies effects), `workbench_draw` (mode rail via `fishkit_ui.segment_text_tab`, per-mode tab strip, the shared-document editor, a status line, a `ui.kit.dialog` palette), the editor edit helpers, the file actions, and the hand-rolled window loop (`poll_window` → `route_event` → `drain_route_msgs` → `step_host_with` → `present`) |
+| `apps/mac/app_tests.blood` | 3 headless tests: render, mode-switch preservation, keystroke capture → commit |
+| `workspace.blood` / `build.sh` | `apps/mac` added to the members; `build` implemented (`blood check` + `blood build --release` over the member package, then a minimal `.app` Info.plist) |
+
+### Modules reused vs written
+
+- **Reused — Blood `ui` 0.0.26:** `Scene` / `Window` / `View` (col·row·stack·scroll·
+  `editor_in`·button·`on_click`·`on_key`·`on_input_masked`·spacer), `SharedDocument` +
+  `ui.doc` (Document·Edit·EditDelta·Selection·HistoryLimit), `ui.authority` (Owner·
+  ControlRegistry), `ui.tokens.Theme`, `ui.kit.dialog`, `ui.engine` (`field_text_span`,
+  Decl, HostEvent, InputMask, InputKind, KeyIn, Mods, FrameKind), `std.sys.Fs`,
+  `std.path`, `std.text`, `std.bytes`.
+- **Reused — vendored `fishkit_ui`:** `segment_text_tab`, `list_row`, `symbol_button`,
+  `section_label`, `body_label` (the workbench chrome; the rest of the kit stays unused).
+- **Reused — `inkfish_core` (L1 core):** `DocumentRegistry` / `DocumentRecord`,
+  `FileIdentity` / `DocumentKind` / `classify`, `Mode` / `ModeLayout` / `SessionState`,
+  `CommandRegistry` + the L1 `cmd_*` set, `save_target` / `plan_save` / `fingerprint` /
+  `write_file_atomic`.
+- **Written this slice:** `apps/mac/{package.blood,panel.m,main.blood,app_tests.blood}`
+  and the repurposed `core/typecommit_tests.blood`. No new engine, storage or policy
+  code — the app is glue over the core and `ui`.
+
+### Measurements (this machine, not donor numbers)
+
+| Check | Result |
+| ----- | ------ |
+| `bash build.sh build` | **ok** — `inkfish_mac.main` → `out/Inkfish.app/Contents/MacOS/Inkfish` |
+| `bash build.sh test` | **39/39 passed** (16 executed fresh, 23 cached) — adds 3 `inkfish_mac` tests |
+| Workbench render (headless) | editor field declares at the computed key path `root/body/editor_slot/doc` and renders the seeded scratch (**308 bytes**); the mode tab, commands button and rail row are controls; the a11y tree is non-empty |
+| Keystroke capture | `.Commit` / `.Backspace` / `.Left` on the focused editor become `EditorText` / `EditorBackspace` / `EditorMoveLeft`, queue through `on`, and commit (the doc goes dirty) |
+| Mode-switch preservation | edit a Notes doc → dirty; switch to Live (empty layout) and back → the tab and its dirty text survive (each mode's layout + the registry's book persist) |
+| Live window | runs 5+ min at **~41 MB RSS**, empty stderr; the window is 1180×760 (CGWindowList) |
+| Editor cost | unchanged from the spike: 10 MB edit pair p50 0.44 ms, 2 004-line key-to-visible p95 1.61 ms (EDITOR_SPIKE.md) |
+
+### Not verified (carried forward)
+
+- **No pixel capture** — the dev Mac's screen is locked and the window opened on
+  another Space, so `look`/`view` could not screenshot it; the render is verified
+  headlessly (the 3 `inkfish_mac` tests) and the live window only by process health
+  + CGWindowList. Re-shoot on unlock.
+- **Cmd-shortcut key cases** — the `v.key(Char { ch }, mods, …)` bindings assume the
+  reported char case tracks Shift; the capture test drives `.Commit`/`.Key` directly,
+  so a live ⌘S / ⌘⇧S keypress has not been observed end-to-end.
+- **Caret / selection rendering, click-to-position** — the editor commits text and
+  moves the caret programmatically; click-to-set-caret and selection-highlight paint
+  are L2 (editor spec §205), and Up/Down line navigation is not wired.
+- **File panels + a real round-trip in the live app** — the panels compile/link but
+  a modal NSOpenPanel is not driven under the screen lock; the open→read→edit→save
+  policy is covered by the core's MemFs tests, not by a live picker interaction.

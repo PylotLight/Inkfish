@@ -1,0 +1,106 @@
+/// Headless render evidence for the L1 workbench (the screen-lock on the dev Mac
+/// blocks a screenshot, so the window is verified through the scene itself): the
+/// mode rail, tab strip, shared-document editor and status line all declare, and
+/// the editor field — bound through the registry's book and the computed key path
+/// `root/body/editor_slot/doc` — carries the seeded scratch text.
+namespace inkfish_mac
+
+/// The `input_with` update callback for tests: mirrors `ui.App.on` (queue, apply
+/// later) so a driven keystroke lands in `route_msgs` exactly as in the live loop.
+priv fn app_on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.route_msgs.push(msg.clone())
+    cmds
+}
+
+test "focused editor input becomes editor messages" {
+    provide { Panels, std.sys.MemFs } {
+        let s = AppState.new(0u64)
+        ensure_active_pane(mut s)
+        let w = ui.Scene.open_in<Msg>(WIN, CAP, 1180.0, 760.0)
+        let sh = ui.Window.headless(theme())
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let field = editor_field()
+        w.input_with(mut s, .Focus(field), workbench_draw, app_on)
+        // A committed character and an editing key both reach the editor's input mask.
+        w.input_with(mut s, .Commit { text: "X", composed: false }, workbench_draw, app_on)
+        w.input_with(mut s, .Key { key: ui.KeyIn.Backspace }, workbench_draw, app_on)
+        w.input_with(mut s, .Key { key: ui.KeyIn.Left }, workbench_draw, app_on)
+        let saw_text = false
+        let saw_backspace = false
+        let saw_move = false
+        let n = s.route_msgs.len()
+        for i in 0..n {
+            let m = s.route_msgs[i]
+            if m is .EditorText { saw_text = true }
+            if m is .EditorBackspace { saw_backspace = true }
+            if m is .EditorMoveLeft { saw_move = true }
+        }
+        assert saw_text
+        assert saw_backspace
+        assert saw_move
+        // And the queued messages commit through the writer path.
+        drain_route_msgs(mut s, mut w)
+        assert inkfish_core.DocumentRegistry.is_dirty(s.reg, s.session.notes.active)
+    }
+}
+
+test "the workbench draws: rail, tabs, editor and status all declare" {
+    let s = AppState.new(0u64)
+    ensure_active_pane(mut s)
+    let w = ui.Scene.open_in<Msg>(WIN, CAP, 1180.0, 760.0)
+    let sh = ui.Window.headless(theme())
+    let text = ui.OutlineText {}
+    let kind = w.step_with(s, mut sh, text, workbench_draw)
+    let _ = dbg("frame kind = ${kind}")
+
+    // The editor field exists at the computed key path and shows the scratch text.
+    let field = editor_field()
+    let control = w.control(field)
+    assert control is Option.Some(_)
+    let rendered = read_field_text(w, field)
+    assert rendered.len() > 0u64
+    let _ = dbg("editor renders ${rendered.len()} bytes")
+
+    // The chrome declares: mode tabs, the commands button, the rail and status.
+    let mode_tab = ui.key("root").child("topbar").child("mode_notes")
+    assert w.control(mode_tab) is Option.Some(_)
+    let palette_btn = ui.key("root").child("topbar").child("palette_btn")
+    assert w.control(palette_btn) is Option.Some(_)
+    // The rail lists the seeded document as an interactive row (shared registry).
+    let rail_row = ui.key("root").child("body").child("rail").child("rail_0")
+    assert w.control(rail_row) is Option.Some(_)
+    // The whole workbench is exposed to accessibility.
+    assert w.a11y_count() > 0u64
+}
+
+test "mode switch keeps the seeded tab and its dirty text across modes" {
+    let s = AppState.new(0u64)
+    ensure_active_pane(mut s)
+    let w = ui.Scene.open_in<Msg>(WIN, CAP, 1180.0, 760.0)
+    let sh = ui.Window.headless(theme())
+    let text = ui.OutlineText {}
+    let _ = w.step_with(s, mut sh, text, workbench_draw)
+
+    // Notes holds the seeded scratch; edit it so it is dirty.
+    let notes_doc = s.session.notes.active
+    assert notes_doc != 0u64
+    // Commit an edit through the app's writer path.
+    let psess = active_session(s)
+    assert psess is .Some(_)
+    editor_insert(mut s, mut w, "EDITED")
+    assert inkfish_core.DocumentRegistry.is_dirty(s.reg, notes_doc)
+
+    // Switch to Live (a different, empty layout) and back: the tab and its dirty
+    // text survive because each mode's layout and the registry's book persist.
+    s.session.mode = .Live
+    ensure_active_pane(mut s)
+    assert s.session.live.active == 0u64
+    s.session.mode = .Notes
+    ensure_active_pane(mut s)
+    assert s.session.notes.active == notes_doc
+    assert inkfish_core.DocumentRegistry.is_dirty(s.reg, notes_doc)
+    let _ = w.step_with(s, mut sh, text, workbench_draw)
+    let rendered = read_field_text(w, editor_field())
+    assert rendered.contains("EDITED")
+}

@@ -1,0 +1,59 @@
+/// The L1 app's editing contract, pinned by the L0 editor-spike investigation:
+/// a `View.editor_in` MultiLine field is a projection of the `ui.SharedDocument`,
+/// and the engine routes NO text into it — `input_with(.Focus/.Key/.Commit)` leaves
+/// the book untouched. The APP is the sole writer: one addressed
+/// `Scene.edit_document` commits through the registry's book, bumps the revision and
+/// re-renders the field. (`apps/mac/main.blood` translates keystrokes into exactly
+/// these edits.) This test is the regression gate for that division of labour.
+namespace inkfish_core
+
+struct TypeApp {
+    reg: DocumentRegistry
+    id: u64
+    pane: ui.authority.Owner
+}
+
+priv fn type_draw(s: TypeApp, mut v: ui.View<u64>) {
+    v.col("panes", ui.Box {}, |mut v| { v.editor("e", "E", s.reg.records[0].book, s.pane) })
+}
+
+priv fn type_on(mut _s: TypeApp, move _m: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+test "editor_in does not auto-commit; the app commits via edit_document" {
+    let w = ui.Scene.open_in<u64>(1, 16, 200.0, 60.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let r = DocumentRegistry.new()
+    let id = r.open(workspace_identity("/t.md"), "ab", false, "")
+    let pane = r.mount_view(id, ui.key("vp"), 1)
+    let .Some(p) = pane else { assert false; return }
+    let app = TypeApp { reg: r, id, pane: p }
+    let _ = w.step_with(app, mut sh, text, type_draw)
+    let eid = ui.key("panes").child("e")
+
+    // Focus + raw key + IME commit: none of these write a MultiLine editor.
+    w.input_with(mut app, .Focus(eid), type_draw, type_on)
+    w.input_with(mut app, .Key { key: ui.KeyIn.Char { ch: 'h' } }, type_draw, type_on)
+    let _ = w.step_with(app, mut sh, text, type_draw)
+    w.input_with(mut app, .Commit { text: "!", composed: false }, type_draw, type_on)
+    let _ = w.step_with(app, mut sh, text, type_draw)
+    assert app.reg.revision(id) == 0u64
+
+    // The app is the writer: one addressed edit at the end commits "cd".
+    let sel = ui.doc.Selection { anchor: 2, caret: 2 }
+    let delta = w.edit_document(mut app.reg.records[0].book, eid, 0,
+        ui.doc.Edit.Replace { selection: sel, text: "cd" })
+    assert delta is .Some(ui.doc.EditDelta { at: 2, deleted_len: 0, inserted_len: 2, rev: 1 })
+    assert app.reg.revision(id) == 1u64
+
+    // Rebuild, then the rendered field carries the committed text.
+    let _ = w.step_with(app, mut sh, text, type_draw)
+    let span = ui.engine.field_text_span(w.slab.v.decl, eid)
+    let .Some((at, len)) = span else { assert false; return }
+    let bytes: [u8] = w.slab.v.decl.bytes.view_of()
+    let start = at.to_u64()
+    let rendered = std.text.from_utf8_lossy(bytes[start..start + len.to_u64()])
+    assert rendered == "abcd"
+}

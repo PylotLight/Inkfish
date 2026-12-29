@@ -49,6 +49,29 @@ blood_cc_setup() {
     export BLOOD_CC="$out/inkfish-cc" INKFISH_UI_PKG="$ui_dir"
 }
 
+# Minimal .app Info.plist so the built binary launches as a real macOS app
+# (own dock presence, not a bare terminal process).
+write_plist() {
+    local plist="$1" name="$2" id="$3" ver="$4"
+    cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>${name}</string>
+    <key>CFBundleDisplayName</key><string>${name}</string>
+    <key>CFBundleIdentifier</key><string>${id}</string>
+    <key>CFBundleExecutable</key><string>${name}</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>${ver}</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+}
+
 case "${1:-}" in
     bootstrap)
         if [[ "${2:-}" == "--force" || ! -x "$blood" || "$("$blood" -V 2>/dev/null)" != "blood $version ("* ]]; then
@@ -123,10 +146,21 @@ case "${1:-}" in
         (cd "$project/vendor/fishkit-ui" && shasum -a 256 -c "$project/tools/vendor-digests.txt")
         echo "audit ok"
         ;;
-    build|perf|dist)
-        # I1 adds the first entry/main package, app bundle and perf marks;
-        # dist comes with I6. Keep the Surffish runner interface complete.
-        echo "${1}: deferred (I0 gate is bootstrap + check + test + audit)"
+    build)
+        # L1: compile + link the Mac workbench app over the shared workspace.
+        # `blood build` in the member package resolves the workspace's path deps
+        # (inkfish_core, vendored fishkit-ui) and the ui native host via BLOOD_CC.
+        need_blood
+        blood_cc_setup
+        mkdir -p "$out/Inkfish.app/Contents/MacOS"
+        (cd "$project/apps/mac" && "$blood" check && "$blood" build --release \
+            -o "$out/Inkfish.app/Contents/MacOS/Inkfish")
+        write_plist "$out/Inkfish.app/Contents/Info.plist" "Inkfish" "com.pylotlight.inkfish" "0.1.0"
+        echo "$out/Inkfish.app/Contents/MacOS/Inkfish"
+        ;;
+    perf|dist)
+        # Perf marks arrive with L3; dist comes with I6.
+        echo "${1}: deferred (L1 gate is bootstrap + check + test + audit + build)"
         ;;
     *)
         echo "Usage: bash build.sh {bootstrap|doctor|check|test|audit|build|perf|dist}" >&2
