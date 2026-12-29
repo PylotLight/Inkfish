@@ -1,0 +1,98 @@
+/// Storage policy router and save orchestration — design §2 "Save vs sync: make
+/// the privilege boundary real" and §4 (`storage/`). Pure policy plus the atomic
+/// file effect; no UI. The router decides WHERE a save goes and validates
+/// preconditions (expected revision + disk fingerprint); the filesystem service
+/// writes atomically and reports success/conflict.
+///
+/// A save never clears dirtiness unless the revision it wrote is still current:
+/// "UI never clears dirty if newer revision exists".
+namespace inkfish_core
+
+/// Why a save was refused or a write failed.
+pub enum SaveFailure {
+    /// The buffer moved past the revision the save was planned for.
+    StaleRevision { expected: u64, current: u64 }
+    /// The file on disk changed since it was opened/saved (external edit).
+    DiskChanged { expected: u64, actual: u64 }
+    /// A scratch buffer has no path: Save As is required.
+    NoPath
+    /// The filesystem write itself failed.
+    Io
+}
+
+/// The outcome of one save attempt.
+pub enum SaveOutcome {
+    /// Written: the buffer is now `rev`, disk fingerprint is `fingerprint`.
+    Saved { rev: u64, fingerprint: u64 }
+    /// Refused; the caller preserves the draft and offers compare/retry/Save As.
+    Refused { why: SaveFailure }
+}
+
+/// The storage target for a save, decided by the document's kind — never by the
+/// active mode alone. Vault and workspace files write through the atomic path;
+/// scratch has no path (Save As required).
+pub enum SaveTarget {
+    /// Atomic temp+rename write to `path`.
+    AtomicFile { path: str }
+    /// Pathless: the caller must resolve a location first (Save As / move to vault).
+    NeedsLocation
+}
+
+pub fn save_target(kind: DocumentKind) -> SaveTarget {
+    match kind {
+        .VaultFile { .. } | .WorkspaceFile { .. } => .AtomicFile { path: kind_path(kind) },
+        .Scratch { .. } => .NeedsLocation
+    }
+}
+
+/// A fingerprint of a file's on-disk state, for the external-change guard.
+/// Mixes size, mtime and inode (rotate+xor — no overflow) so a same-size
+/// rewrite still trips it.
+pub fn fingerprint(st: view std.sys.Stat) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let a = (h ^ st.len).rotate_left(23) ^ st.inode
+    return (a ^ st.modified.ns.to_u64()).rotate_left(37)
+}
+
+/// Read a file's fingerprint (0 when missing or unreadable).
+pub fn fingerprint_of(path: str) -> u64 needs { std.sys.Fs } {
+    return try {
+        let st = std.sys.Fs.stat(path)?
+        fingerprint(st)
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+}
+
+/// Plan one save: validate the revision and disk fingerprint, then choose the
+/// target. Pure — no I/O. The caller executes `AtomicFile` writes with
+/// `write_file_atomic` and reports the new fingerprint.
+pub fn plan_save(expected_rev: u64, current_rev: u64, expected_fingerprint: u64, actual_fingerprint: u64,
+    kind: DocumentKind) -> Result<SaveTarget, SaveFailure> {
+    if current_rev != expected_rev {
+        return .Err(.StaleRevision { expected: expected_rev, current: current_rev })
+    }
+    match kind {
+        .Scratch { .. } => return .Err(.NoPath),
+        _ => ()
+    }
+    if actual_fingerprint != expected_fingerprint && expected_fingerprint != 0u64 {
+        return .Err(.DiskChanged { expected: expected_fingerprint, actual: actual_fingerprint })
+    }
+    return .Ok(.AtomicFile { path: kind_path(kind) })
+}
+
+/// Write `text` atomically (temp + rename) and return the new fingerprint, or
+/// `.None` on I/O failure. Ensures the parent directory exists first (the
+/// atomic temp+rename needs it; MemFs and the real filesystem both do).
+pub fn write_file_atomic(path: str, text: str) -> Option<u64> needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    let parent = std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() {
+        let _ = std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => () }
+    }
+    let _ = std.sys.Fs.write_atomic(path, bytes.view_of()) catch { std.sys.IoError { .. } => () }
+    let ok = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !ok { return .None }
+    return .Some(fingerprint_of(path))
+}

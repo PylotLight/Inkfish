@@ -1,0 +1,200 @@
+/// The shared document registry — design §2 "Document registry: one owner per
+/// open file · revisions" and §4 module map (`registry/`). One record per
+/// canonical file (or scratch buffer); the `ui.SharedDocument` inside is the
+/// single authoritative buffer and undo stack, shared by every view/pane that
+/// opens it.
+///
+/// Ownership follows Blood's rules: records live in a `Vec` the app can borrow
+/// (`for rec in registry.records` to render, `mut registry.records[i].book` to
+/// commit an edit through a `Scene`). `.clone()` would deep-copy the buffer, so
+/// nothing here clones a book. Helper methods carry the identity/dedup/policy
+/// logic; `records` stays reachable for the view layer's borrows.
+namespace inkfish_core
+
+/// One open document: identity, the authoritative buffer, the registry's own
+/// writer pane (a stable revision handle), and save/conflict state.
+pub struct DocumentRecord {
+    pub id: u64
+    pub identity: FileIdentity
+    pub book: ui.SharedDocument
+    /// The registry's pane — never rendered; it exists so `revision()` can read
+    /// the true document revision through `session()` even with no view open.
+    pub owner_pane: ui.authority.Owner
+    /// Revision at the last successful save (or open). Dirty is derived:
+    /// `revision() != saved_rev`.
+    pub saved_rev: u64
+    /// Disk fingerprint (size/mtime/inode mix) at the last save or open, for the
+    /// external-change conflict guard. 0 for scratch.
+    pub fingerprint: u64
+    pub read_only: bool
+    pub read_only_reason: str
+}
+
+pub struct DocumentRegistry {
+    /// Open documents in open order. The view layer borrows this to render tabs
+    /// and editors; `records[i].book` mut-borrows to commit edits.
+    pub records: Vec<DocumentRecord>
+    priv next_id: u64
+    /// Canonical path → record id, for dedup across tabs/modes/windows.
+    priv by_path: Vec<(str, u64)>
+}
+
+pub fn DocumentRegistry.new() -> DocumentRegistry {
+    DocumentRegistry { records: Vec.new<DocumentRecord>(), next_id: 1u64, by_path: Vec.new<(str, u64)>() }
+}
+
+/// Number of open documents.
+pub fn DocumentRegistry.len(r: DocumentRegistry) -> u64 { r.records.len() }
+
+/// Position of `id` in `records`, or `MAX` when absent.
+pub fn DocumentRegistry.index_of(r: DocumentRegistry, id: u64) -> u64 {
+    for i in 0..r.records.len() {
+        if r.records[i].id == id { return i }
+    }
+    return std.u64.MAX
+}
+
+/// The true current revision, read through the registry's own pane. Any live
+/// pane tracks the document revision (commits remap all panes), so this is
+/// exact even with no view open.
+pub fn DocumentRegistry.revision(r: DocumentRegistry, id: u64) -> u64 {
+    let i = r.index_of(id)
+    if i == std.u64.MAX { return 0u64 }
+    let rec = r.records[i]
+    let .Some(pane) = rec.book.session(rec.owner_pane) else { return 0u64 }
+    return pane.rev
+}
+
+/// Dirty when the buffer has moved past the last saved revision.
+pub fn DocumentRegistry.is_dirty(r: DocumentRegistry, id: u64) -> bool {
+    let i = r.index_of(id)
+    if i == std.u64.MAX { return false }
+    return r.revision(id) != r.records[i].saved_rev
+}
+
+/// Find an open document by canonical path (dedup across tabs/modes/windows).
+pub fn DocumentRegistry.find(r: DocumentRegistry, path: str) -> Option<u64> {
+    let canon = std.path.normalize(path)
+    for (p, id) in r.by_path {
+        if p == canon { return .Some(id) }
+    }
+    return .None
+}
+
+/// Open (or dedup) a file. An existing canonical path returns its id and the
+/// caller's `text` is ignored — one buffer per file, never a second writer.
+/// `read_only`/`reason` mark binary or unsupported-encoding previews. `text` and
+/// `reason` are consumed (moved into the record); on a dedup hit they are dropped.
+pub fn DocumentRegistry.open(mut r: DocumentRegistry, identity: FileIdentity, move text: str, read_only: bool,
+    move reason: str) -> u64 {
+    if kind_is_file(identity.kind) {
+        let canon = std.path.normalize(identity.path)
+        if r.find(canon) is .Some(existing) { return existing }
+        return r.push_file(move canon, identity.kind.clone(), move text, read_only, move reason)
+    }
+    // Scratch: always a fresh buffer (no path, no dedup).
+    return r.push_scratch(move text, read_only, move reason)
+}
+
+/// A pathless scratch buffer (Untitled). Optional explicit draft is a storage
+/// choice, never implicit.
+pub fn DocumentRegistry.open_scratch(mut r: DocumentRegistry, move text: str) -> u64 {
+    return r.push_scratch(move text, false, "")
+}
+
+priv fn DocumentRegistry.push_file(mut r: DocumentRegistry, move canon: str, move kind: DocumentKind,
+    move text: str, read_only: bool, move reason: str) -> u64 {
+    let doc_id = ui.key("doc-${r.next_id}")
+    let .Some(book) = ui.SharedDocument.new(doc_id, move text, ui.doc.HistoryLimit {}, 4) else { return 0u64 }
+    let pane_id = ui.key("owner-${r.next_id}")
+    let .Some(pane) = book.mount(pane_id, 0) else { return 0u64 }
+    let id = r.next_id
+    r.next_id += 2u64
+    r.by_path.push((canon.clone(), id))
+    r.records.push(DocumentRecord {
+        id
+        identity: FileIdentity { path: canon, kind }
+        book
+        owner_pane: pane
+        saved_rev: 0u64
+        fingerprint: 0u64
+        read_only
+        read_only_reason: reason
+    })
+    return id
+}
+
+priv fn DocumentRegistry.push_scratch(mut r: DocumentRegistry, move text: str, read_only: bool, move reason: str) -> u64 {
+    let doc_id = ui.key("doc-${r.next_id}")
+    let .Some(book) = ui.SharedDocument.new(doc_id, move text, ui.doc.HistoryLimit {}, 4) else { return 0u64 }
+    let pane_id = ui.key("owner-${r.next_id}")
+    let .Some(pane) = book.mount(pane_id, 0) else { return 0u64 }
+    let id = r.next_id
+    r.next_id += 2u64
+    r.records.push(DocumentRecord {
+        id
+        identity: FileIdentity { path: "", kind: .Scratch { scratch: id } }
+        book
+        owner_pane: pane
+        saved_rev: 0u64
+        fingerprint: 0u64
+        read_only
+        read_only_reason: reason
+    })
+    return id
+}
+
+/// Mount a view pane for one projection of the document (a tab, split, or a
+/// mode's editor). Each view gets its own selection/scroll; closing it retires
+/// only that pane, never the document or a pending save.
+pub fn DocumentRegistry.mount_view(mut r: DocumentRegistry, id: u64, key: ui.Id, window: u64) -> Option<ui.authority.Owner> {
+    let i = r.index_of(id)
+    if i == std.u64.MAX { return .None }
+    return r.records[i].book.mount(key, window)
+}
+
+/// Set a view pane's selection and scroll (restored on return). Base revision
+/// must be current; a stale base is refused without moving the pane.
+pub fn DocumentRegistry.position(mut r: DocumentRegistry, id: u64, owner: ui.authority.Owner, base_rev: u64,
+    selection: ui.doc.Selection, scroll_y: f32) -> bool {
+    let i = r.index_of(id)
+    if i == std.u64.MAX { return false }
+    return r.records[i].book.position(owner, base_rev, selection, scroll_y)
+}
+
+/// Record a successful save: the buffer is now `rev`, and `fingerprint` is the
+/// disk state it was written against. Clears dirtiness (derived).
+pub fn DocumentRegistry.mark_saved(mut r: DocumentRegistry, id: u64, rev: u64, fingerprint: u64) {
+    let i = r.index_of(id)
+    if i == std.u64.MAX { return }
+    r.records[i].saved_rev = rev
+    r.records[i].fingerprint = fingerprint
+}
+
+/// Refresh the stored disk fingerprint after an external change was accepted
+/// (clean reload) or a conflict resolved.
+pub fn DocumentRegistry.set_fingerprint(mut r: DocumentRegistry, id: u64, fingerprint: u64) {
+    let i = r.index_of(id)
+    if i == std.u64.MAX { return }
+    r.records[i].fingerprint = fingerprint
+}
+
+/// Close a document: retire its record and path alias. Views holding panes of
+/// it stop rendering (their `pane_live` goes false with the book).
+pub fn DocumentRegistry.close(mut r: DocumentRegistry, id: u64) {
+    if r.index_of(id) == std.u64.MAX { return }
+    // Move the vectors out, filter, refill — `for x in move v` hands owned
+    // elements to the sink, and a field can move out alone if refilled.
+    let recs = r.records
+    let kept = Vec.with_capacity<DocumentRecord>(recs.len())
+    for rec in move recs {
+        if rec.id != id { kept.push(move rec) }
+    }
+    r.records = kept
+    let paths = r.by_path
+    let fresh = Vec.with_capacity<(str, u64)>(paths.len())
+    for (p, pid) in move paths {
+        if pid != id { fresh.push((p, pid)) }
+    }
+    r.by_path = fresh
+}

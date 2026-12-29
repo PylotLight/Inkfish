@@ -1,0 +1,79 @@
+/// L1 session + command tests: mode switching preserves every mode's layout,
+/// trust gating, and palette visibility per mode.
+namespace inkfish_core
+
+test "mode switch preserves tabs, active doc and geometry of every mode" {
+    let s = SessionState.new()
+    // Give each mode distinct state.
+    s.notes.tab_ids.push(11u64)
+    s.notes.active = 11u64
+    s.notes.rail_width = 260.0
+    s.notes.split_preview = true
+    s.live.tab_ids.push(22u64)
+    s.live.active = 22u64
+    s.live.panel_open = true
+    s.scratch.tab_ids.push(33u64)
+    s.scratch.active = 33u64
+
+    // Switch Notes → Live → Scratch → Notes; each layout survives untouched.
+    let prev = s.set_mode(.Live)
+    assert prev is .Notes
+    assert s.mode is .Live
+    assert s.live.panel_open && s.live.active == 22u64
+    s.set_mode(.Scratch)
+    assert s.scratch.active == 33u64
+    s.set_mode(.Notes)
+    assert s.mode is .Notes
+    assert s.notes.active == 11u64 && s.notes.rail_width == 260.0 && s.notes.split_preview
+    // The layout accessor agrees with the concrete field.
+    assert s.layout(.Notes).active == 11u64
+    assert s.layout(.Live).active == 22u64
+}
+
+test "trust gating: untrusted no launch, trusted yes, idempotent" {
+    let s = SessionState.new()
+    assert !s.is_trusted("/ws/proj")
+    s.trust("/ws/proj")
+    assert s.is_trusted("/ws/proj")
+    // A child of a trusted root is trusted.
+    assert s.is_trusted("/ws/proj/src")
+    s.trust("/ws/proj") // idempotent
+    let n = s.trusted_roots.len()
+    s.trust("/ws/proj")
+    assert s.trusted_roots.len() == n
+    // An unrelated root is not.
+    assert !s.is_trusted("/other")
+}
+
+priv fn has_cmd(cmds: Vec<Command>, id: str) -> bool {
+    for c in cmds { if c.id == id { return true } }
+    return false
+}
+
+test "command palette visibility follows the mode" {
+    let r = CommandRegistry.default()
+    assert r.len() > 0u64
+    // Save is available everywhere.
+    let notes = r.visible(.Notes)
+    let live = r.visible(.Live)
+    let scratch = r.visible(.Scratch)
+    assert has_cmd(notes, "file.save") && has_cmd(live, "file.save") && has_cmd(scratch, "file.save")
+    // Terminal is Live-only.
+    assert has_cmd(live, "terminal.new") && !has_cmd(notes, "terminal.new") && !has_cmd(scratch, "terminal.new")
+    // Vault search is Notes-only; move-to-vault is Scratch-only.
+    assert has_cmd(notes, "notes.search") && !has_cmd(live, "notes.search")
+    assert has_cmd(scratch, "scratch.move_to_vault") && !has_cmd(notes, "scratch.move_to_vault")
+    // Preview split is Notes+Live, not Scratch.
+    assert has_cmd(notes, "view.preview") && has_cmd(live, "view.preview") && !has_cmd(scratch, "view.preview")
+    // Every visible command is gated to the mode.
+    for c in live { assert (c.modes & MODE_LIVE) != 0u8 }
+}
+
+test "register replaces by id rather than duplicating" {
+    let r = CommandRegistry.new()
+    r.register(Command { id: "x", title: "First", modes: MODE_ALL, shortcut: "" })
+    r.register(Command { id: "x", title: "Second", modes: MODE_ALL, shortcut: "" })
+    assert r.len() == 1u64
+    let vis = r.visible(.Notes)
+    assert vis.len() == 1u64 && vis[0u64].title == "Second"
+}

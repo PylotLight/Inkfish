@@ -1,0 +1,131 @@
+/// The command registry — design §4: "The command palette is a registry of
+/// typed action IDs and capability requirements, not a shell interpreter. Mode
+/// routing changes available actions." Pure: ids, titles, gating and ordering.
+/// The app maps each id to a behavior; the core never executes anything.
+namespace inkfish_core
+
+/// One palette entry: a typed action id, its title, which modes expose it, and
+/// a display shortcut. `modes` is a `mode_bit` bitmask (see `session.blood`).
+pub struct Command {
+    pub id: str
+    pub title: str
+    pub modes: u8
+    /// Display-only accelerator (e.g. "Cmd+S"); L1 does not bind keys here.
+    pub shortcut: str
+}
+
+pub struct CommandRegistry {
+    commands: Vec<Command>
+}
+
+pub fn CommandRegistry.new() -> CommandRegistry {
+    CommandRegistry { commands: Vec.new<Command>() }
+}
+
+/// Register (or replace by id) a command. `cmd` is consumed.
+pub fn CommandRegistry.register(mut r: CommandRegistry, move cmd: Command) {
+    for i in 0..r.commands.len() {
+        if r.commands[i].id == cmd.id {
+            r.commands[i] = cmd
+            return
+        }
+    }
+    r.commands.push(cmd)
+}
+
+/// Is `cmd` available in `mode`?
+pub fn CommandRegistry.available(r: CommandRegistry, cmd: Command, mode: Mode) -> bool {
+    return (cmd.modes & mode_bit(mode)) != 0u8
+}
+
+/// The commands available in `mode`, in registration order — the palette's
+/// content. The app resolves each id to a behavior.
+pub fn CommandRegistry.visible(r: CommandRegistry, mode: Mode) -> Vec<Command> {
+    let out = Vec.with_capacity<Command>(r.commands.len())
+    for cmd in r.commands {
+        if (cmd.modes & mode_bit(mode)) != 0u8 { out.push(cmd.clone()) }
+    }
+    return out
+}
+
+/// Number of registered commands.
+pub fn CommandRegistry.len(r: CommandRegistry) -> u64 { r.commands.len() }
+
+// ---------------------------------------------------------------------------
+// The L1 action set. Ids are stable; the app dispatches on them.
+// ---------------------------------------------------------------------------
+
+pub fn cmd_open_file() -> Command {
+    Command { id: "file.open", title: "Open File…", modes: MODE_ALL, shortcut: "Cmd+O" }
+}
+pub fn cmd_save() -> Command {
+    Command { id: "file.save", title: "Save", modes: MODE_ALL, shortcut: "Cmd+S" }
+}
+pub fn cmd_save_as() -> Command {
+    Command { id: "file.save_as", title: "Save As…", modes: MODE_ALL, shortcut: "Cmd+Shift+S" }
+}
+pub fn cmd_new_scratch() -> Command {
+    Command { id: "file.new_scratch", title: "New Scratch Buffer", modes: MODE_ALL, shortcut: "Cmd+N" }
+}
+pub fn cmd_close_tab() -> Command {
+    Command { id: "tab.close", title: "Close Tab", modes: MODE_ALL, shortcut: "Cmd+W" }
+}
+pub fn cmd_next_tab() -> Command {
+    Command { id: "tab.next", title: "Next Tab", modes: MODE_ALL, shortcut: "Cmd+`" }
+}
+pub fn cmd_prev_tab() -> Command {
+    Command { id: "tab.prev", title: "Previous Tab", modes: MODE_ALL, shortcut: "Cmd+Shift+`" }
+}
+pub fn cmd_toggle_preview() -> Command {
+    Command { id: "view.preview", title: "Toggle Preview Split", modes: MODE_NOTES | MODE_LIVE, shortcut: "Cmd+Shift+P" }
+}
+pub fn cmd_mode_notes() -> Command {
+    Command { id: "mode.notes", title: "Notes Mode", modes: MODE_ALL, shortcut: "Cmd+1" }
+}
+pub fn cmd_mode_live() -> Command {
+    Command { id: "mode.live", title: "Live Mode", modes: MODE_ALL, shortcut: "Cmd+2" }
+}
+pub fn cmd_mode_scratch() -> Command {
+    Command { id: "mode.scratch", title: "Scratch Mode", modes: MODE_ALL, shortcut: "Cmd+3" }
+}
+pub fn cmd_open_folder() -> Command {
+    Command { id: "workspace.open_folder", title: "Open Folder…", modes: MODE_LIVE, shortcut: "" }
+}
+pub fn cmd_new_terminal() -> Command {
+    Command { id: "terminal.new", title: "New Terminal", modes: MODE_LIVE, shortcut: "Ctrl+`" }
+}
+pub fn cmd_search_vault() -> Command {
+    Command { id: "notes.search", title: "Search Vault", modes: MODE_NOTES, shortcut: "Cmd+Shift+F" }
+}
+pub fn cmd_quick_capture() -> Command {
+    Command { id: "notes.capture", title: "Quick Capture", modes: MODE_ALL, shortcut: "Cmd+Shift+Space" }
+}
+pub fn cmd_discard_scratch() -> Command {
+    Command { id: "scratch.discard", title: "Discard Scratch", modes: MODE_SCRATCH, shortcut: "" }
+}
+pub fn cmd_move_to_vault() -> Command {
+    Command { id: "scratch.move_to_vault", title: "Move to Vault…", modes: MODE_SCRATCH, shortcut: "" }
+}
+
+/// The default L1 command set, in palette order.
+pub fn CommandRegistry.default() -> CommandRegistry {
+    let r = CommandRegistry.new()
+    r.register(cmd_quick_capture())
+    r.register(cmd_open_file())
+    r.register(cmd_open_folder())
+    r.register(cmd_new_scratch())
+    r.register(cmd_save())
+    r.register(cmd_save_as())
+    r.register(cmd_close_tab())
+    r.register(cmd_next_tab())
+    r.register(cmd_prev_tab())
+    r.register(cmd_toggle_preview())
+    r.register(cmd_search_vault())
+    r.register(cmd_new_terminal())
+    r.register(cmd_mode_notes())
+    r.register(cmd_mode_live())
+    r.register(cmd_mode_scratch())
+    r.register(cmd_discard_scratch())
+    r.register(cmd_move_to_vault())
+    return r
+}

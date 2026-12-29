@@ -1,0 +1,144 @@
+/// L1 registry tests: identity/dedup, classification, revisions, dirty/save,
+/// close, view panes — and the exit gate "two views edit same content with one
+/// undo". Headless (ui.Scene/Window.headless); no window, no disk.
+namespace inkfish_core
+
+/// The app state mirrors the real Mac app: the registry (holding the books) is
+/// the state; draws borrow `reg.records[i].book`, edits mut-borrow it in place.
+/// Nothing extracts or clones a book.
+struct RegApp {
+    reg: DocumentRegistry
+    id: u64
+    left: ui.authority.Owner
+    right: ui.authority.Owner
+}
+
+priv fn reg_draw(s: RegApp, mut v: ui.View<u64>) {
+    v.scroll("panes", ui.Box {}, |mut v| {
+        v.editor("left", "Left", s.reg.records[0u64].book, s.left)
+        v.editor("right", "Right", s.reg.records[0u64].book, s.right)
+    })
+}
+
+priv fn reg_on(mut _s: RegApp, move _m: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+fn workspace_identity(move path: str) -> FileIdentity {
+    FileIdentity { path: path.clone(), kind: .WorkspaceFile { path, workspace: "" } }
+}
+
+test "open dedupes by canonical path — one record, one buffer per file" {
+    let r = DocumentRegistry.new()
+    let a = r.open(workspace_identity("/vault/notes/day.md"), "# day\n", false, "")
+    assert a != 0u64
+    let b = r.open(workspace_identity("/vault/notes/day.md"), "ignored second text", false, "")
+    assert b == a // same file → same record, text ignored
+    assert r.len() == 1u64
+    assert (r.find("/vault/notes/day.md") ?? 0u64) == a
+    // A different file is a distinct record.
+    let c = r.open(workspace_identity("/vault/notes/other.md"), "# other\n", false, "")
+    assert c != a && r.len() == 2u64
+}
+
+test "classification: vault path, workspace path, scratch" {
+    let vault_roots = Vec.new<str>()
+    vault_roots.push("/Users/x/vault")
+    let in_vault = classify("/Users/x/vault/notes/day.md", vault_roots, "/ws")
+    assert in_vault is .VaultFile { vault: "/Users/x/vault", rel: "notes/day.md" }
+    let outside = classify("/Users/x/code/readme.md", vault_roots, "/ws")
+    assert outside is .WorkspaceFile { path: "/Users/x/code/readme.md", workspace: "/ws" }
+    assert kind_is_file(in_vault) && kind_is_file(outside)
+    assert kind_rel(in_vault) == "notes/day.md"
+    assert kind_path(in_vault) == "/Users/x/vault/notes/day.md"
+    assert !kind_is_file(.Scratch { scratch: 1u64 }) && kind_path(.Scratch { scratch: 1u64 }) == ""
+}
+
+test "a path inside the vault is a VaultFile even when Live opened it" {
+    let vault_roots = Vec.new<str>()
+    vault_roots.push("/v")
+    // Live opens a file that happens to live in the vault: still vault-managed.
+    let kind = classify("/v/inbox/capture.md", vault_roots, "/v")
+    assert kind is .VaultFile { vault: "/v", rel: "inbox/capture.md" }
+}
+
+test "revision, dirty and mark_saved" {
+    let r = DocumentRegistry.new()
+    let id = r.open(workspace_identity("/f.md"), "abc", false, "")
+    assert r.revision(id) == 0u64
+    assert !r.is_dirty(id)
+    r.mark_saved(id, 0u64, 12345u64)
+    assert !r.is_dirty(id)
+    // Simulate the buffer moving past the saved revision (the app reports it).
+    // Dirty is derived from revision() != saved_rev; bump saved_rev down.
+    r.records[0u64].saved_rev = 0u64
+    // (revision is 0 with no edits, so still clean — exercise the dirty path via
+    //  the two-pane edit test below, which commits a real edit.)
+    assert !r.is_dirty(id)
+    r.set_fingerprint(id, 999u64)
+    assert r.records[0u64].fingerprint == 999u64
+}
+
+test "close retires the record and its path alias" {
+    let r = DocumentRegistry.new()
+    let a = r.open(workspace_identity("/a.md"), "a", false, "")
+    let b = r.open(workspace_identity("/b.md"), "b", false, "")
+    assert r.len() == 2u64
+    r.close(a)
+    assert r.len() == 1u64
+    assert r.find("/a.md") is .None
+    assert (r.find("/b.md") ?? 0u64) == b
+    r.close(a) // idempotent
+    assert r.len() == 1u64
+}
+
+test "mount_view gives each projection its own live pane" {
+    let r = DocumentRegistry.new()
+    let id = r.open(workspace_identity("/shared.md"), "x", false, "")
+    let p1 = r.mount_view(id, ui.key("view-1"), 1)
+    let p2 = r.mount_view(id, ui.key("view-2"), 2)
+    assert p1 is .Some(_) && p2 is .Some(_)
+    // An unknown id mounts nothing.
+    assert r.mount_view(9999u64, ui.key("view-3"), 1) is .None
+}
+
+test "exit gate: two views edit the same content with one undo" {
+    let w = ui.Scene.open_in<u64>(1, 32, 360.0, 96.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let r = DocumentRegistry.new()
+    let id = r.open(workspace_identity("/note.md"), "Alpha\nBeta\nGamma", false, "")
+    assert id != 0u64
+    let left = r.mount_view(id, ui.key("view-left"), 1)
+    let right = r.mount_view(id, ui.key("view-right"), 1)
+    let .Some(l) = left else { assert false; return }
+    let .Some(rr) = right else { assert false; return }
+
+    let app = RegApp { reg: r, id, left: l, right: rr }
+    // Independent view state per pane.
+    assert app.reg.position(id, l, 0, ui.doc.Selection { anchor: 5, caret: 1 }, 40.0)
+    assert app.reg.position(id, rr, 0, ui.doc.Selection { anchor: 8, caret: 12 }, 12.0)
+    let _ = w.step_with(app, mut sh, text, reg_draw)
+
+    // One view edits; hoist the revision so the mut-borrow is the only live one.
+    let eid = ui.key("panes").child("right")
+    let cur = app.reg.revision(id)
+    let cut = ui.doc.Selection { anchor: 6, caret: 10 }
+    let edit = w.edit_document(mut app.reg.records[0u64].book, eid, cur, .Replace { selection: cut, text: "B" })
+    assert edit is .Some(_)
+    assert app.reg.revision(id) == 1u64
+    assert app.reg.is_dirty(id)
+
+    // The registry's owner pane (and thus the other projection) remapped too.
+    let rev_now = app.reg.revision(id)
+    let .Some(pl) = app.reg.records[0u64].book.session(l) else { assert false; return }
+    assert pl.rev == rev_now && pl.scroll_y == 40.0
+
+    // One undo restores the content for both.
+    let cur2 = app.reg.revision(id)
+    let undo = w.edit_document(mut app.reg.records[0u64].book, eid, cur2, .Undo)
+    assert undo is .Some(_)
+    assert app.reg.revision(id) == 2u64
+    app.reg.mark_saved(id, app.reg.revision(id), 777u64)
+    assert !app.reg.is_dirty(id)
+}

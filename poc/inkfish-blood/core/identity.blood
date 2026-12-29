@@ -1,0 +1,96 @@
+/// Document identity and storage classification — design §2 "Context and
+/// storage identity" (INKFISH_LIVE_WORKBENCH.md). Pure: no UI, no filesystem.
+///
+/// A document is classified **once on open** (or by a deliberate reclassification
+/// transaction); the mode switch alone never reroutes storage. Scratch has no
+/// path. A path inside the active vault is a VaultFile even when Live opened it
+/// ("path alias into vault routed as Notes") — never a second local writer that
+/// bypasses sync.
+namespace inkfish_core
+
+/// Where a document's bytes live and who owns the write.
+pub enum DocumentKind {
+    /// Markdown/asset managed by a vault (syncs later): vault id + vault-relative path.
+    VaultFile { vault: str, rel: str }
+    /// Ordinary local file under an explicit workspace root (or standalone, empty root).
+    WorkspaceFile { path: str, workspace: str }
+    /// No path: memory only; an optional local recoverable draft is an explicit choice.
+    Scratch { scratch: u64 }
+}
+
+/// Canonical path plus context policy. The registry keys on this and dedupes
+/// aliases (symlinks/case) to one underlying file, retaining the display path.
+/// Android carries a URI + provider document id instead of a POSIX path; the
+/// shape is the same, the path field is empty there.
+pub struct FileIdentity {
+    pub path: str
+    pub kind: DocumentKind
+}
+
+/// True when `kind` names a real on-disk file (vault or workspace), as opposed
+/// to a pathless scratch buffer.
+pub fn kind_is_file(kind: DocumentKind) -> bool {
+    match kind {
+        .VaultFile { .. } => true,
+        .WorkspaceFile { .. } => true,
+        .Scratch { .. } => false
+    }
+}
+
+/// Vault-relative path of a vault file, or "" for the others.
+pub fn kind_rel(kind: DocumentKind) -> str {
+    match kind {
+        .VaultFile { rel } => rel.clone(),
+        _ => ""
+    }
+}
+
+/// The on-disk path of a file kind, or "" for scratch.
+pub fn kind_path(kind: DocumentKind) -> str {
+    match kind {
+        .VaultFile { vault, rel } => std.path.join(vault, rel),
+        .WorkspaceFile { path } => path.clone(),
+        .Scratch { .. } => ""
+    }
+}
+
+/// Is `path` inside (or equal to) `dir`? Normalizes both sides first, and treats
+/// a bare name as not-under so a vault can never swallow the whole filesystem.
+pub fn path_is_under(path: str, dir: str) -> bool {
+    if dir.is_empty() { return false }
+    let p = std.path.normalize(path)
+    let d = std.path.normalize(dir)
+    if p == d { return true }
+    std.path.is_under_in(std.path.host_flavor(), p, d)
+}
+
+/// Classify an absolute path against the configured vault root(s).
+///
+/// - Inside a vault root → `VaultFile` (the first matching root wins; roots are
+///   checked in order so an explicitly chosen vault beats a nested one).
+/// - Otherwise → `WorkspaceFile` under `workspace` (the chosen root, or "" when
+///   the file was opened standalone with no folder).
+///
+/// The caller canonicalizes (`std.sys.Fs.resolve`) before classifying; a scratch
+/// buffer never reaches here (it is created explicitly, with no path).
+pub fn classify(path: str, vault_roots: Vec<str>, workspace: str) -> DocumentKind {
+    for root in vault_roots {
+        if path_is_under(path, root) {
+            let rel = relative_to(path, root)
+            return .VaultFile { vault: root.clone(), rel }
+        }
+    }
+    return .WorkspaceFile { path: path.clone(), workspace: workspace.clone() }
+}
+
+/// `path` relative to `root` (both normalized), without the leading separator.
+/// Returns "" when `path` is not under `root` (caller checks first).
+pub fn relative_to(path: str, root: str) -> str {
+    let p = std.path.normalize(path)
+    let r = std.path.normalize(root)
+    if p == r { return "" }
+    let rsep = if r.ends_with("/") { r.len() } else { r.len() + 1u64 }
+    if p.len() <= r.len() { return "" }
+    // Own the substring: `p` is a local and cannot escape via a view.
+    return p[rsep..p.len()].clone()
+}

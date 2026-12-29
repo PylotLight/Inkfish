@@ -1,0 +1,127 @@
+/// Mode routing and session state — design §1 "Mode switch is navigation and
+/// policy context, not a second editor implementation" and §4 (`inkfish_core/`).
+/// Pure: no UI, no filesystem. Each mode keeps its own layout (tabs, active
+/// document, rail/panel geometry, split, scroll); switching mode swaps the
+/// active layout and preserves every other mode's, so "mode switch keeps tabs,
+/// dirty text, focus and geometry" holds by construction.
+namespace inkfish_core
+
+/// The three workbench contexts.
+pub enum Mode {
+    /// Persistent vault: Today, inbox, library, tree, tags, search.
+    Notes
+    /// Any file or explicitly opened directory: file tree, Git, LSP, terminal.
+    Live
+    /// Unsaved buffer, optional explicit local draft: no path, no implicit note.
+    Scratch
+}
+
+/// Bit flags for command availability (see `commands.blood`).
+pub const MODE_NOTES: u8 = 1u8
+pub const MODE_LIVE: u8 = 2u8
+pub const MODE_SCRATCH: u8 = 4u8
+pub const MODE_ALL: u8 = 7u8
+
+/// The bit for a mode, for command gating.
+pub fn mode_bit(mode: Mode) -> u8 {
+    match mode {
+        .Notes => MODE_NOTES,
+        .Live => MODE_LIVE,
+        .Scratch => MODE_SCRATCH
+    }
+}
+
+/// One mode's preserved layout. Document ids reference the shared registry;
+/// the layout never owns buffer text (that stays in the registry's books).
+pub struct ModeLayout {
+    /// Open document ids, in tab order (the tab group).
+    pub tab_ids: Vec<u64>
+    /// The active document id (0 = none / empty editor).
+    pub active: u64
+    /// Left rail visible + its animated width.
+    pub rail_open: bool
+    pub rail_width: f32
+    /// Bottom panel (terminal / problems / output) — a Live capability.
+    pub panel_open: bool
+    /// Source + rendered preview split.
+    pub split_preview: bool
+    /// Scroll anchor of the active view, restored on return.
+    pub scroll_y: f32
+}
+
+pub const RAIL_WIDTH_DEFAULT: f32 = 240.0
+
+pub fn ModeLayout.new() -> ModeLayout {
+    ModeLayout {
+        tab_ids: Vec.new<u64>()
+        active: 0u64
+        rail_open: true
+        rail_width: RAIL_WIDTH_DEFAULT
+        panel_open: false
+        split_preview: false
+        scroll_y: 0.0
+    }
+}
+
+/// Active mode plus every mode's preserved layout, the vault/workspace roots and
+/// trusted roots. Layouts and paths persist; buffer text and transcripts never
+/// do (design §2 SessionState).
+pub struct SessionState {
+    pub mode: Mode
+    pub notes: ModeLayout
+    pub live: ModeLayout
+    pub scratch: ModeLayout
+    /// Vault roots (in priority order); a path under one is a VaultFile.
+    pub vault_roots: Vec<str>
+    /// The chosen workspace root for Live ("" = standalone files, no folder).
+    pub workspace: str
+    /// Explicitly trusted roots (LSP may launch there); remembered locally.
+    pub trusted_roots: Vec<str>
+}
+
+pub fn SessionState.new() -> SessionState {
+    SessionState {
+        mode: .Notes
+        notes: ModeLayout.new()
+        live: ModeLayout.new()
+        scratch: ModeLayout.new()
+        vault_roots: Vec.new<str>()
+        workspace: ""
+        trusted_roots: Vec.new<str>()
+    }
+}
+
+/// The layout for `mode`, borrowed for reading. Mutate the concrete field
+/// (`state.notes` / `state.live` / `state.scratch`) to change it.
+pub fn SessionState.layout(s: SessionState, mode: Mode) -> view ModeLayout {
+    match mode {
+        .Notes => s.notes,
+        .Live => s.live,
+        .Scratch => s.scratch
+    }
+}
+
+/// Switch the active mode. Every layout is preserved untouched; the caller
+/// re-renders against the new mode's layout. Returns the previous mode.
+pub fn SessionState.set_mode(mut s: SessionState, move mode: Mode) -> Mode {
+    let prev = s.mode
+    s.mode = mode
+    return prev
+}
+
+/// Is `path` an explicitly trusted root (LSP launch scope)?
+pub fn SessionState.is_trusted(s: SessionState, path: str) -> bool {
+    for root in s.trusted_roots {
+        if path_is_under(path, root) { return true }
+    }
+    return false
+}
+
+/// Trust a root (remembered locally; idempotent).
+pub fn SessionState.trust(mut s: SessionState, path: str) {
+    let canon = std.path.normalize(path)
+    for root in s.trusted_roots {
+        if root == canon { return }
+    }
+    s.trusted_roots.push(canon)
+}

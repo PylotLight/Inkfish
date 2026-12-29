@@ -1,0 +1,49 @@
+/// L1 storage tests: save planning (stale/disk/scratch/ok), targets, and the
+/// atomic write round-trip. MemFs for I/O — no disk, no window.
+namespace inkfish_core
+
+test "plan_save: happy path, stale revision, disk change, scratch" {
+    let kind: DocumentKind = .WorkspaceFile { path: "/f.md", workspace: "" }
+    // Happy path: revision current, disk unchanged.
+    assert plan_save(3u64, 3u64, 500u64, 500u64, kind) is .Ok(.AtomicFile { path: "/f.md" })
+    // First save (no fingerprint yet) skips the disk check.
+    assert plan_save(0u64, 0u64, 0u64, 999u64, kind) is .Ok(.AtomicFile { path: "/f.md" })
+    // Buffer moved past the planned revision.
+    assert plan_save(3u64, 4u64, 500u64, 500u64, kind) is .Err(.StaleRevision { expected: 3u64, current: 4u64 })
+    // Disk changed under us (external edit).
+    assert plan_save(3u64, 3u64, 500u64, 501u64, kind) is .Err(.DiskChanged { expected: 500u64, actual: 501u64 })
+    // Scratch has no path.
+    assert plan_save(0u64, 0u64, 0u64, 0u64, .Scratch { scratch: 1u64 }) is .Err(.NoPath)
+}
+
+test "save_target follows the kind, never the mode" {
+    assert save_target(.WorkspaceFile { path: "/a.md", workspace: "" }) is .AtomicFile { path: "/a.md" }
+    assert save_target(.VaultFile { vault: "/v", rel: "n.md" }) is .AtomicFile { path: "/v/n.md" }
+    assert save_target(.Scratch { scratch: 2u64 }) is .NeedsLocation
+}
+
+test "fingerprint distinguishes content, size and inode" {
+    let a = std.sys.Stat { kind: .File, len: 10u64, modified: std.time.Timestamp { ns: 100 }, inode: 1u64 }
+    let b = std.sys.Stat { kind: .File, len: 10u64, modified: std.time.Timestamp { ns: 100 }, inode: 2u64 }
+    let c = std.sys.Stat { kind: .File, len: 11u64, modified: std.time.Timestamp { ns: 100 }, inode: 1u64 }
+    assert fingerprint(a) != fingerprint(b) // inode change trips it
+    assert fingerprint(a) != fingerprint(c) // size change trips it
+    assert fingerprint(a) == fingerprint(a)
+}
+
+test "write_file_atomic round-trips through MemFs and fingerprints the result" {
+    provide { std.sys.MemFs } {
+        let before = fingerprint_of("/out/note.md")
+        assert before == 0u64 // missing
+        let fp = write_file_atomic("/out/note.md", "# saved\n")
+        let .Some(fpv) = fp else { assert false; return }
+        let back = std.sys.Fs.read_text("/out/note.md")?
+        assert back == "# saved\n"
+        // Rewriting with different bytes changes the fingerprint.
+        let fp2 = write_file_atomic("/out/note.md", "# saved again\n")
+        let .Some(fp2v) = fp2 else { assert false; return }
+        assert fp2v != fpv
+        assert fingerprint_of("/out/note.md") == fp2v
+    }
+}
+
