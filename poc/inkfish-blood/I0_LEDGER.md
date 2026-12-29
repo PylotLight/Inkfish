@@ -465,3 +465,87 @@ Markdown projection, code → syntax projection; Scratch keeps the second
 - **Caret / selection paint, click-to-position, Up/Down nav** (L1/L2 carry) —
   still open in the editor field.
 - **Image assets** (L2 carry) — unchanged.
+
+## L4a — Sync codec: wire primitives from the TS oracle (`inkfish_core`) — 30 December 2026
+
+First slice of **L4 / base M2–M3 (Android & sync)**: `src/shared/sync/protocol.ts`
+(+ `bytes.ts`, `hash.ts`) ported to Blood as `core/sync_codec.blood` and pinned
+by golden vectors captured from the oracle itself. No app wiring yet — this is
+the codec L4b–L4f (planner, engine, wire, Mac/Android hosts) build on.
+
+### The exit gates — how each passes
+
+- **Vector parity, not donor benchmarks.** `fixtures/sync/capture.ts` (bun, run
+  from the repo root) drives the real oracle (protocol.ts
+  seal/open/sealJson/openJson/encodePairUri/decodePairUri/safeRel + hash.ts +
+  @noble/ciphers) and writes `fixtures/sync/vectors.json` +
+  `vectors.blood.txt`; the block is pasted into `core/sync_codec_tests.blood`.
+  Coverage: 3 sha256 cases (incl. "abc" → ba7816bf…), 4 XChaCha vectors
+  (empty, 5 B, 55 B, 1000 B multi-block), 5 base64 cases, 2 AAD strings,
+  3 sealed bodies, 1 JSON envelope, 1 pair URI, 15 safe_rel cases.
+- **The cipher composition was proven before productionising it.** HChaCha20
+  extracts result words x0..x3, x12..x15; inner nonce = `0000 ‖ n[16..24]`;
+  poly1305 key = chacha block 0; data blocks start at counter 1. A scratch
+  probe brute-forced extraction × nonce map × counter starts against noble —
+  all 4 vectors matched one composition (pick=0, 0/0/1) — and the codec
+  re-verifies via the vectors on every run.
+- **Behaviour vectors cannot pin** is hand-tested: tamper (one-bit flip →
+  None), wrong key → None, random-nonce seal/open round-trips (fresh nonce,
+  24-byte nonce returned for the replay check), lenient base64 (whitespace,
+  both alphabets, impossible remainder → None), pair-URI guards (scheme,
+  alphabet, empty payload, v≠1, missing key, trim), byte-exact re-encode of a
+  decoded pair URI, and the constant pins (PROTOCOL/MIN_PEER/47821/47822/
+  TTL=SKEW=300 000 ms/MAX_CHUNK 4 MiB/x-inkfish-peer).
+- **Gates:** `bash build.sh test` **103/103** (92 before), `check` ok,
+  `audit` ok, `build` ok (the app is unchanged — the codec is not wired in).
+
+### What ships
+
+- `core/sync_codec.blood` — constants, hex + sha256_hex, base64
+  (standard/url/lenient-decode), XChaCha20-Poly1305-IETF seal/open, sync_aad,
+  sealed bodies (fixed + random nonce), JSON envelope `{"ts":N,"body":…}`
+  with the typed-decode path, `@derive(std.Json)` SyncPair + pair-URI
+  encode/decode, safe_rel.
+- `fixtures/sync/` — capture.ts, vectors.json, vectors.blood.txt (the
+  fixtures README promised the sync set with I4; it lands here).
+
+### Measurements (this machine, not donor numbers)
+
+- Seal of a 1 MiB note body: **33 ms**; open: **32 ms**; sha256 of 1 MiB:
+  **<1 ms** (std native). Sealed length for 1 MiB = 1 398 156 b64 chars =
+  ceil((1 048 576+24+16)/3)·4 — exactly the oracle's framing.
+- Suite: 103/103 (executed 65, cached 38); audit ok; app build ok.
+- **Android toolchain unblocked**: brew openjdk 27.0.1 + cmdline-tools, then
+  sdkmanager `platforms;android-28` + `ndk;27.0.12077973`;
+  `blood build --target aarch64-unknown-linux-android28 --emit cdylib` now
+  produces an ELF aarch64 shared object from a probe package with an
+  `@export`. No device yet (adb empty) — "actual Mac/Android" sync waits on
+  hardware or an emulator at L4f.
+
+### Design notes worth keeping
+
+- **The tag covers the ciphertext.** The first open re-sealed the received
+  body and compared tags — it passed the empty-plaintext case and failed
+  everywhere else, because mac(body) ≠ mac(ct). Fixed by splitting
+  keystream/polytag: open verifies first, then decrypts.
+- **Blood gotchas settled here:** `[u8; N]` has no `.view_of()` (it coerces
+  at call sites); `std.text.byte`'s index is u64 while `push_scalar` wants
+  u32; the Char constructor is `std.text.Char(u32)` (no `from_u8`);
+  `std.buf` has new/reserve but no with_capacity; a `test` takes no `needs`
+  — wrap the body in `provide { std.sys.Random.Live }` / `Clock.Live`;
+  inside tests a bare `?` propagates `fails` to a test failure.
+- **The envelope body stays a `std.json.Value`** — the engine types it with
+  `std.json.decode<T>(Value.encode(body))`; the test pins that round-trip
+  byte-exact against the oracle's compact JSON (key order included).
+- **Recorded gaps:** safe_rel's 1024 cap counts bytes (TS counts UTF-16
+  units — observable only past ~341 CJK chars); base64 decode rejects a
+  length%4==1 remainder instead of truncating; NFC normalization still absent
+  from std (foldPath gap lands with L4b).
+
+### Not verified (carried forward)
+
+- All L1–L3 carries (no pixel capture, live chord cases, caret/selection,
+  clipboard/bell surfaces, image placeholders, workspace watching).
+- The codec has not run on a phone: vectors prove parity on macOS/arm64
+  native and the NDK probe proves the Android target compiles, but the
+  device/emulator run is L4f.
