@@ -1,0 +1,1777 @@
+{
+ "compat": {
+  "pvCases": [
+   {
+    "xShow": "undefined",
+    "want": {
+     "protocol": 1,
+     "minPeer": 1
+    }
+   },
+   {
+    "x": null,
+    "xShow": "null",
+    "want": {
+     "protocol": 1,
+     "minPeer": 1
+    }
+   },
+   {
+    "x": {},
+    "xShow": "{}",
+    "want": {
+     "protocol": 1,
+     "minPeer": 1
+    }
+   },
+   {
+    "x": {
+     "v": 1
+    },
+    "xShow": "{v:1}",
+    "want": {
+     "protocol": 1,
+     "minPeer": 1
+    }
+   },
+   {
+    "x": {
+     "v": 3
+    },
+    "xShow": "{v:3}",
+    "want": {
+     "protocol": 3,
+     "minPeer": 1
+    }
+   },
+   {
+    "x": {
+     "protocol": "2",
+     "minPeer": "1"
+    },
+    "xShow": "{protocol:\"2\",minPeer:\"1\"}",
+    "want": {
+     "protocol": 2,
+     "minPeer": 1
+    }
+   },
+   {
+    "x": {
+     "protocol": "banana",
+     "minPeer": -4
+    },
+    "xShow": "{protocol:\"banana\",minPeer:-4}",
+    "want": {
+     "protocol": 1,
+     "minPeer": 1
+    }
+   },
+   {
+    "x": {
+     "protocol": 2.5
+    },
+    "xShow": "{protocol:2.5}",
+    "want": {
+     "protocol": 1,
+     "minPeer": 1
+    }
+   },
+   {
+    "x": {
+     "v": 1,
+     "protocol": 2
+    },
+    "xShow": "{v:1,protocol:2}",
+    "want": {
+     "protocol": 2,
+     "minPeer": 1
+    }
+   }
+  ],
+  "compatCases": [
+   {
+    "self": {
+     "protocol": 1,
+     "minPeer": 1
+    },
+    "peer": {
+     "protocol": 1,
+     "minPeer": 1
+    },
+    "want": "ok"
+   },
+   {
+    "self": {
+     "protocol": 1,
+     "minPeer": 1
+    },
+    "peer": {
+     "protocol": 1,
+     "minPeer": 1
+    },
+    "want": "ok"
+   },
+   {
+    "self": {
+     "protocol": 3,
+     "minPeer": 2
+    },
+    "peer": {
+     "protocol": 2,
+     "minPeer": 1
+    },
+    "want": "ok"
+   },
+   {
+    "self": {
+     "protocol": 2,
+     "minPeer": 2
+    },
+    "peer": {
+     "protocol": 1,
+     "minPeer": 1
+    },
+    "want": "peer-outdated"
+   },
+   {
+    "self": {
+     "protocol": 1,
+     "minPeer": 1
+    },
+    "peer": {
+     "protocol": 2,
+     "minPeer": 2
+    },
+    "want": "self-outdated"
+   },
+   {
+    "self": {
+     "protocol": 1,
+     "minPeer": 3
+    },
+    "peer": {
+     "protocol": 3,
+     "minPeer": 1
+    },
+    "want": "ok"
+   }
+  ],
+  "outdatedCases": [
+   {
+    "side": "mac",
+    "c": "peer-outdated",
+    "want": "phone"
+   },
+   {
+    "side": "phone",
+    "c": "peer-outdated",
+    "want": "mac"
+   },
+   {
+    "side": "mac",
+    "c": "self-outdated",
+    "want": "mac"
+   },
+   {
+    "side": "phone",
+    "c": "self-outdated",
+    "want": "phone"
+   },
+   {
+    "side": "mac",
+    "c": "ok",
+    "want": null
+   }
+  ],
+  "labelCases": [
+   {
+    "side": "phone",
+    "want": "update phone"
+   },
+   {
+    "side": "mac",
+    "want": "update Mac"
+   }
+  ],
+  "incompatBodyCases": [
+   {
+    "app": "phone",
+    "mac": {
+     "protocol": 2,
+     "minPeer": 2
+    },
+    "phone": {
+     "protocol": 1,
+     "minPeer": 1
+    },
+    "body": "incompatible:phone:mac v2 (needs phone ≥v2), phone v1 (needs mac ≥v1)",
+    "parsed": "phone"
+   },
+   {
+    "app": "mac",
+    "mac": {
+     "protocol": 1,
+     "minPeer": 1
+    },
+    "phone": {
+     "protocol": 2,
+     "minPeer": 2
+    },
+    "body": "incompatible:mac:mac v1 (needs phone ≥v1), phone v2 (needs mac ≥v2)",
+    "parsed": "mac"
+   }
+  ],
+  "parseIncompatCases": [
+   {
+    "body": "bad seal",
+    "want": null
+   },
+   {
+    "body": "incompatible:phone:mac v2 (needs phone ≥v2), phone v1 (needs mac ≥v1)",
+    "want": "phone"
+   },
+   {
+    "body": "incompatible:mac:whatever",
+    "want": "mac"
+   }
+  ],
+  "versionHeadersCase": {
+   "protocol": "1",
+   "minPeer": "1",
+   "protocolHeader": "x-inkfish-protocol",
+   "minPeerHeader": "x-inkfish-min-peer",
+   "headers": {
+    "x-inkfish-protocol": "1",
+    "x-inkfish-min-peer": "1"
+   },
+   "incompatibleStatus": 426
+  }
+ },
+ "progress": {
+  "percentCases": [
+   {
+    "p": {
+     "stage": "downloading",
+     "done": 1,
+     "total": 4,
+     "bytesDone": 0,
+     "bytesTotal": 0,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "want": 25
+   },
+   {
+    "p": {
+     "stage": "downloading",
+     "done": 1,
+     "total": 4,
+     "bytesDone": 50,
+     "bytesTotal": 100,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "want": 50
+   },
+   {
+    "p": {
+     "stage": "downloading",
+     "done": 0,
+     "total": 0,
+     "bytesDone": 0,
+     "bytesTotal": 0,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "want": null
+   },
+   {
+    "p": {
+     "stage": "downloading",
+     "done": 1,
+     "total": 3,
+     "bytesDone": 0,
+     "bytesTotal": 0,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "want": 33
+   },
+   {
+    "p": {
+     "stage": "downloading",
+     "done": 0,
+     "total": 0,
+     "bytesDone": 150,
+     "bytesTotal": 100,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "want": 100
+   }
+  ],
+  "etaCases": [
+   {
+    "p": {
+     "stage": "downloading",
+     "done": 0,
+     "total": 0,
+     "bytesDone": 25,
+     "bytesTotal": 100,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "now": 4000,
+    "want": 12000
+   },
+   {
+    "p": {
+     "stage": "downloading",
+     "done": 0,
+     "total": 0,
+     "bytesDone": 25,
+     "bytesTotal": 100,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "now": 1000,
+    "want": null
+   },
+   {
+    "p": {
+     "stage": "downloading",
+     "done": 2,
+     "total": 2,
+     "bytesDone": 0,
+     "bytesTotal": 0,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "now": 10000,
+    "want": null
+   },
+   {
+    "p": {
+     "stage": "downloading",
+     "done": 0,
+     "total": 0,
+     "bytesDone": 50,
+     "bytesTotal": 100,
+     "startedAt": 1000,
+     "stageAt": 0
+    },
+    "now": 100000,
+    "want": 100000
+   }
+  ],
+  "mbCases": [
+   {
+    "bytes": 0,
+    "want": "1 KB"
+   },
+   {
+    "bytes": 1023,
+    "want": "1 KB"
+   },
+   {
+    "bytes": 1024,
+    "want": "1 KB"
+   },
+   {
+    "bytes": 1536,
+    "want": "2 KB"
+   },
+   {
+    "bytes": 1048576,
+    "want": "1.0 MB"
+   },
+   {
+    "bytes": 5500000,
+    "want": "5.2 MB"
+   },
+   {
+    "bytes": 10485760,
+    "want": "10 MB"
+   },
+   {
+    "bytes": 15728640,
+    "want": "15 MB"
+   }
+  ],
+  "secsCases": [
+   {
+    "ms": 0,
+    "want": "0s"
+   },
+   {
+    "ms": 999,
+    "want": "1s"
+   },
+   {
+    "ms": 1000,
+    "want": "1s"
+   },
+   {
+    "ms": 4200,
+    "want": "4.2s"
+   },
+   {
+    "ms": 59999,
+    "want": "60s"
+   },
+   {
+    "ms": 60000,
+    "want": "1m 0s"
+   },
+   {
+    "ms": 90000,
+    "want": "1m 30s"
+   },
+   {
+    "ms": 3661000,
+    "want": "61m 1s"
+   }
+  ],
+  "lineCases": [
+   {
+    "p": {
+     "stage": "downloading",
+     "done": 30,
+     "total": 120,
+     "bytesDone": 3145728,
+     "bytesTotal": 12582912,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "now": 4000,
+    "want": "downloading 30 of 120 · 3.0 MB of 12 MB · ~12s left"
+   },
+   {
+    "p": {
+     "stage": "comparing",
+     "done": 0,
+     "total": 0,
+     "bytesDone": 0,
+     "bytesTotal": 0,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "now": 4000,
+    "want": "comparing"
+   },
+   {
+    "p": {
+     "stage": "uploading",
+     "done": 1,
+     "total": 2,
+     "bytesDone": 1024,
+     "bytesTotal": 2048,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "now": 4000,
+    "want": "uploading 1 of 2 · ~4s left"
+   },
+   {
+    "p": {
+     "stage": "done",
+     "done": 0,
+     "total": 0,
+     "bytesDone": 0,
+     "bytesTotal": 0,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "now": 4000,
+    "want": "done"
+   }
+  ],
+  "shortCases": [
+   {
+    "p": {
+     "stage": "comparing",
+     "done": 0,
+     "total": 0,
+     "bytesDone": 0,
+     "bytesTotal": 0,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "want": "comparing"
+   },
+   {
+    "p": {
+     "stage": "downloading",
+     "done": 9,
+     "total": 10,
+     "bytesDone": 0,
+     "bytesTotal": 0,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "want": "90%"
+   },
+   {
+    "p": {
+     "stage": "applying",
+     "done": 0,
+     "total": 0,
+     "bytesDone": 0,
+     "bytesTotal": 0,
+     "startedAt": 0,
+     "stageAt": 0
+    },
+    "want": "applying"
+   }
+  ],
+  "runCases": [
+   {
+    "r": {
+     "at": 1,
+     "ms": 4200,
+     "pulled": 12,
+     "pushed": 3,
+     "merged": 0,
+     "moved": 2,
+     "deleted": 0,
+     "conflicts": 1
+    },
+    "want": "↓12 ↑3 · 2 moved · 1 conflict · 4.2s"
+   },
+   {
+    "r": {
+     "at": 1,
+     "ms": 300,
+     "pulled": 0,
+     "pushed": 0,
+     "merged": 0,
+     "moved": 0,
+     "deleted": 0,
+     "conflicts": 0
+    },
+    "want": "nothing to do · 0.3s"
+   },
+   {
+    "r": {
+     "at": 1,
+     "ms": 4200,
+     "pulled": 12,
+     "pushed": 3,
+     "merged": 0,
+     "moved": 2,
+     "deleted": 0,
+     "conflicts": 1,
+     "error": "offline"
+    },
+    "want": "failed: offline"
+   },
+   {
+    "r": {
+     "at": 1,
+     "ms": 4200,
+     "pulled": 0,
+     "pushed": 0,
+     "merged": 1,
+     "moved": 0,
+     "deleted": 2,
+     "conflicts": 3
+    },
+    "want": "1 merged · 2 deleted · 3 conflicts · 4.2s"
+   }
+  ],
+  "pushRunCase": {
+   "cap": 10,
+   "want": [
+    {
+     "at": 3,
+     "ms": 4200,
+     "pulled": 12,
+     "pushed": 3,
+     "merged": 0,
+     "moved": 2,
+     "deleted": 0,
+     "conflicts": 1
+    },
+    {
+     "at": 4,
+     "ms": 4200,
+     "pulled": 12,
+     "pushed": 3,
+     "merged": 0,
+     "moved": 2,
+     "deleted": 0,
+     "conflicts": 1
+    },
+    {
+     "at": 5,
+     "ms": 4200,
+     "pulled": 12,
+     "pushed": 3,
+     "merged": 0,
+     "moved": 2,
+     "deleted": 0,
+     "conflicts": 1
+    },
+    {
+     "at": 6,
+     "ms": 4200,
+     "pulled": 12,
+     "pushed": 3,
+     "merged": 0,
+     "moved": 2,
+     "deleted": 0,
+     "conflicts": 1
+    },
+    {
+     "at": 7,
+     "ms": 4200,
+     "pulled": 12,
+     "pushed": 3,
+     "merged": 0,
+     "moved": 2,
+     "deleted": 0,
+     "conflicts": 1
+    },
+    {
+     "at": 8,
+     "ms": 4200,
+     "pulled": 12,
+     "pushed": 3,
+     "merged": 0,
+     "moved": 2,
+     "deleted": 0,
+     "conflicts": 1
+    },
+    {
+     "at": 9,
+     "ms": 4200,
+     "pulled": 12,
+     "pushed": 3,
+     "merged": 0,
+     "moved": 2,
+     "deleted": 0,
+     "conflicts": 1
+    },
+    {
+     "at": 10,
+     "ms": 4200,
+     "pulled": 12,
+     "pushed": 3,
+     "merged": 0,
+     "moved": 2,
+     "deleted": 0,
+     "conflicts": 1
+    },
+    {
+     "at": 11,
+     "ms": 4200,
+     "pulled": 12,
+     "pushed": 3,
+     "merged": 0,
+     "moved": 2,
+     "deleted": 0,
+     "conflicts": 1
+    },
+    {
+     "at": 12,
+     "ms": 4200,
+     "pulled": 12,
+     "pushed": 3,
+     "merged": 0,
+     "moved": 2,
+     "deleted": 0,
+     "conflicts": 1
+    }
+   ]
+  },
+  "runFromReportCase": {
+   "at": 1000,
+   "ms": 1234,
+   "want": {
+    "at": 1000,
+    "ms": 1234,
+    "pulled": 12,
+    "pushed": 3,
+    "merged": 1,
+    "moved": 2,
+    "deleted": 0,
+    "conflicts": 2
+   }
+  },
+  "cleanProgressCases": [
+   {
+    "x": {
+     "stage": "nope"
+    },
+    "now": 1,
+    "want": null
+   },
+   {
+    "x": null,
+    "now": 1,
+    "want": null
+   },
+   {
+    "x": {
+     "stage": "uploading",
+     "done": 2,
+     "total": 4,
+     "bytesDone": -5,
+     "startedAt": 3601000,
+     "stageAt": 3603000,
+     "sentAt": 3605000,
+     "current": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "now": 10000,
+    "want": {
+     "stage": "uploading",
+     "done": 2,
+     "total": 4,
+     "bytesDone": 0,
+     "bytesTotal": 0,
+     "current": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+     "startedAt": 6000,
+     "stageAt": 8000,
+     "at": 10000
+    }
+   },
+   {
+    "x": {
+     "stage": "finding",
+     "done": 0,
+     "total": 0,
+     "sentAt": 50
+    },
+    "now": 100,
+    "want": {
+     "stage": "finding",
+     "done": 0,
+     "total": 0,
+     "bytesDone": 0,
+     "bytesTotal": 0,
+     "startedAt": 100,
+     "stageAt": 100,
+     "at": 100
+    }
+   }
+  ],
+  "cleanRunCases": [
+   {
+    "x": {
+     "pulled": 3,
+     "ms": "x",
+     "error": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    "now": 5,
+    "want": {
+     "at": 5,
+     "ms": 0,
+     "pulled": 3,
+     "pushed": 0,
+     "merged": 0,
+     "moved": 0,
+     "deleted": 0,
+     "conflicts": 0,
+     "error": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    }
+   },
+   {
+    "x": null,
+    "now": 5,
+    "want": null
+   },
+   {
+    "x": "text",
+    "now": 5,
+    "want": null
+   },
+   {
+    "x": {
+     "at": 4,
+     "ms": 9
+    },
+    "now": 5,
+    "want": {
+     "at": 4,
+     "ms": 9,
+     "pulled": 0,
+     "pushed": 0,
+     "merged": 0,
+     "moved": 0,
+     "deleted": 0,
+     "conflicts": 0
+    }
+   },
+   {
+    "x": {
+     "at": 99999999
+    },
+    "now": 5,
+    "want": {
+     "at": 5,
+     "ms": 0,
+     "pulled": 0,
+     "pushed": 0,
+     "merged": 0,
+     "moved": 0,
+     "deleted": 0,
+     "conflicts": 0
+    }
+   }
+  ]
+ },
+ "log": {
+  "summarizeCases": [
+   {
+    "e": {
+     "at": 1,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    "want": "nothing to do"
+   },
+   {
+    "e": {
+     "at": 1,
+     "peer": "Mac",
+     "kind": "sync",
+     "pulled": 12,
+     "pushed": 3
+    },
+    "want": "↓12 · ↑3"
+   },
+   {
+    "e": {
+     "at": 1,
+     "peer": "Mac",
+     "kind": "sync",
+     "pulled": 1,
+     "conflicts": [
+      "a.md",
+      "b.md"
+     ]
+    },
+    "want": "↓1 · 2 conflicts"
+   },
+   {
+    "e": {
+     "at": 1,
+     "peer": "Mac",
+     "kind": "error",
+     "message": "boom"
+    },
+    "want": "boom"
+   },
+   {
+    "e": {
+     "at": 1,
+     "peer": "Mac",
+     "kind": "heal",
+     "message": "merged 1 folder(s)"
+    },
+    "want": "merged 1 folder(s)"
+   },
+   {
+    "e": {
+     "at": 1,
+     "peer": "Pixel",
+     "kind": "apply",
+     "files": 3,
+     "message": "3 file change(s) from Pixel"
+    },
+    "want": "3 file changes from Pixel"
+   },
+   {
+    "e": {
+     "at": 1,
+     "peer": "Pixel",
+     "kind": "apply",
+     "files": 1,
+     "message": "1 file change(s) from Pixel"
+    },
+    "want": "1 file change from Pixel"
+   },
+   {
+    "e": {
+     "at": 1,
+     "peer": "",
+     "kind": "apply",
+     "files": 2,
+     "message": "m"
+    },
+    "want": "2 file changes"
+   },
+   {
+    "e": {
+     "at": 1,
+     "peer": "Mac",
+     "kind": "sync",
+     "merged": 2,
+     "moved": 1,
+     "deleted": 3
+    },
+    "want": "2 merged · 1 moved · 3 deleted"
+   },
+   {
+    "e": {
+     "at": 1,
+     "peer": "Mac",
+     "kind": "hold",
+     "message": "15 files"
+    },
+    "want": "15 files"
+   },
+   {
+    "e": {
+     "at": 1,
+     "peer": "Mac",
+     "kind": "sync",
+     "pulled": 0,
+     "message": "slow network"
+    },
+    "want": "nothing to do"
+   }
+  ],
+  "appendCappedCase": {
+   "cap": 100,
+   "want": [
+    {
+     "at": 10,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 11,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 12,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 13,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 14,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 15,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 16,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 17,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 18,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 19,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 20,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 21,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 22,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 23,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 24,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 25,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 26,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 27,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 28,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 29,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 30,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 31,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 32,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 33,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 34,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 35,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 36,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 37,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 38,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 39,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 40,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 41,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 42,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 43,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 44,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 45,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 46,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 47,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 48,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 49,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 50,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 51,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 52,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 53,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 54,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 55,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 56,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 57,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 58,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 59,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 60,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 61,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 62,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 63,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 64,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 65,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 66,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 67,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 68,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 69,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 70,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 71,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 72,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 73,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 74,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 75,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 76,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 77,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 78,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 79,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 80,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 81,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 82,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 83,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 84,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 85,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 86,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 87,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 88,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 89,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 90,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 91,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 92,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 93,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 94,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 95,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 96,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 97,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 98,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 99,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 100,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 101,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 102,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 103,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 104,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 105,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 106,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 107,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 108,
+     "peer": "Mac",
+     "kind": "sync"
+    },
+    {
+     "at": 109,
+     "peer": "Mac",
+     "kind": "sync"
+    }
+   ]
+  },
+  "collapsed1Case": [
+   {
+    "at": 3000,
+    "peer": "Pixel",
+    "kind": "apply",
+    "files": 44,
+    "message": "23 file change(s) from Pixel",
+    "repeat": 3
+   },
+   {
+    "at": 4000,
+    "peer": "Other",
+    "kind": "apply",
+    "files": 1,
+    "message": "1 file change(s) from Other"
+   },
+   {
+    "at": 604000,
+    "peer": "Other",
+    "kind": "apply",
+    "files": 2,
+    "message": "2 file change(s) from Other"
+   }
+  ],
+  "collapsed2Case": [
+   {
+    "at": 2,
+    "peer": "Mac",
+    "kind": "error",
+    "message": "offline",
+    "repeat": 2
+   },
+   {
+    "at": 4,
+    "peer": "Mac",
+    "kind": "sync",
+    "repeat": 2
+   },
+   {
+    "at": 5,
+    "peer": "Mac",
+    "kind": "sync",
+    "pulled": 2
+   },
+   {
+    "at": 6,
+    "peer": "Mac",
+    "kind": "sync",
+    "pulled": 2
+   }
+  ],
+  "collapsed3Case": [
+   {
+    "at": 3,
+    "peer": "Mac",
+    "kind": "sync",
+    "repeat": 3
+   }
+  ],
+  "shortErrorCases": [
+   {
+    "err": "a\nb",
+    "want": "a"
+   },
+   {
+    "err": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "want": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+   },
+   {
+    "err": "multi\nline\ncap",
+    "want": "multi"
+   }
+  ]
+ },
+ "wire": {
+  "samples": [
+   {
+    "name": "hello",
+    "method": "GET",
+    "path": "/v1/hello",
+    "peer": null,
+    "req": "",
+    "reqPlain": "",
+    "status": 200,
+    "sealed": "{\"app\":\"inkfish\",\"v\":1,\"id\":\"mac-1234567890\",\"name\":\"Mac\",\"protocol\":1,\"minPeer\":1,\"features\":[\"progress\",\"summary\",\"chunks\",\"expect\"]}",
+    "plain": "{\"app\":\"inkfish\",\"v\":1,\"id\":\"mac-1234567890\",\"name\":\"Mac\",\"protocol\":1,\"minPeer\":1,\"features\":[\"progress\",\"summary\",\"chunks\",\"expect\"]}"
+   },
+   {
+    "name": "pair",
+    "method": "POST",
+    "path": "/v1/pair",
+    "peer": "phone-newpeer",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38CVx9mJSLOvVXYS7DOyhxIfMK7pfoyGh9bB9SGqvKQum/CS7tt9/SWAT/GEVc5vJ5lrUFd+PI=",
+    "reqPlain": "{\"name\":\"Pixel 9\"}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38BVMmtVdtUZeyUzkR2+CpRc0fNJWZGZa/jy4Wi7m1LYNKQWHiCL+1epsmuTb6h7GI2vf+lIfOdSWCWYw2PLmQaWE7bieZQb+A=",
+    "plain": "{\"id\":\"mac-1234567890\",\"name\":\"Mac\"}"
+   },
+   {
+    "name": "pair-reused",
+    "method": "POST",
+    "path": "/v1/pair",
+    "peer": "phone-newpeer2",
+    "req": "",
+    "reqPlain": "",
+    "status": 403,
+    "sealed": "no pairing in progress",
+    "plain": "no pairing in progress"
+   },
+   {
+    "name": "manifest",
+    "method": "POST",
+    "path": "/v1/manifest",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38EleMH37JgoWgfPm+ltPHeCGULqVvVUkJGGx1s2f8YyUkQdCYSHg==",
+    "reqPlain": "{}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38F2YxBUem29VkJG0Oe9eyYssxLc2Ydm/vrtjaBs3g5sn2zOEZIUpEPWP3i9DFVW7hNLUJQIRsr89V87HbjLibkgDVPFNENGEuPgZHxCrq8LP+r43eBN8DPQYXxnMrJSKB68dWemfXzthUBNFNEGAIGco4X7VQ/RtmbdmUWBuMPGpFHu0UnsqzCK8bxvJ+hrkGyUUYE2fBHPNKDlw872ZhwipLHecwtDm5Vb7gLv/hDX5kGCirfla8yiO6mXjUAI7Wk6DOQ+jhMphrWAD2bIT6Ktw8sifMRP5mDJW5I6/qWNj2EnchpYBEjLQVaYCguh7XDIqErmqLGWweveN/wlVG+ln+1DJ6ens6eKAPBFD2PydbZsC7NHrzDfKzW9+uLLakAFem9ZoznTNkc6CByOY7p84KpVRr8vYcxFlvHukEYsPv7GZhr0ZgeXQND3MAc9P1A5DEXUyf3wdoIg8Mzv8a6DEaD9wSE6xCY42zRszV2Vmv/I9CNOPlJpJ4KF7TT5M8ZqT/pGX4HQa1htPoy9nnM0QAlBL/wZm53sUfp3qCN53Sjkii2710XnGMgjwCQMhrfal5P9vubyaczFcLMCkSt3ZgTCwGdb6ptU6SztoCx64/piFuYNP8RxdKjmBCtQQPuKKBACilbfQZL3L9bbEvMldHQFQ==",
+    "plain": "{\"manifest\":{\"work/a.md\":{\"hash\":\"6d2d7259f05c8fda7a176dd68407afee37e181a612a86f505b2750fb2faa16fb\",\"size\":9,\"mtime\":0},\"assets/x.bin\":{\"hash\":\"c73f954a0dcd410afe8d2117ec8a4bef49cf677c60045a5f21acfa2a756ff7d5\",\"size\":3,\"mtime\":0},\"daily/2026-10-08.md\":{\"hash\":\"e9ae5edfcc59d4f92ab81265a9d6bb9357d4514d6b8e6ad2c492236754a21e3e\",\"size\":19,\"mtime\":0},\"工作/笔记.md\":{\"hash\":\"86071bb0be184e16c7d377ab652460682c8a969931b41a364677edebca19fbf5\",\"size\":12,\"mtime\":0}}}"
+   },
+   {
+    "name": "get",
+    "method": "POST",
+    "path": "/v1/get",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38GEwqrLcZwFt5oSRqfPWl7AssJZxf60fcNys29PX9vp8MCSVoDWhkvqEvHyyzs8oN8u9vj+cCb1ewMQVqW3E+wcuhnTlkj6Q1mbvvXxdbZu0p78pxsVkjad5PjjMRFP2l3vX2v0Bad",
+    "reqPlain": "{\"paths\":[\"work/a.md\",\"assets/x.bin\",\"工作/笔记.md\",\"gone.md\"]}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38HOuRcfTs9w/K3rJyud4efDgoykEDFHQZEwFQVvzCyhc5MWgZyCAsS/0GHM0WsAfbuHuxAjTdMmg948rM1/wbKw62AtXk8zLxq/GS4FXOG93fjJ4EmY8H8F5PL6B5Jmet/4DcgJqNlzVVplfn9kwAMi96LIu6D3i3M6nZjOj2clhkBRrhFYw==",
+    "plain": "{\"files\":{\"work/a.md\":\"IyBBCgpvbmUK\",\"assets/x.bin\":\"QklO\",\"工作/笔记.md\":\"aMOpbGxvIPCfkJkK\"}}"
+   },
+   {
+    "name": "apply",
+    "method": "POST",
+    "path": "/v1/apply",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38IKKihXpwjvwva1gGlJZrOQyI3hDy1RucAs8qK1XrFcejW65WHT7c/c+dmyoSVyH2woYhv6kj3OpDLNIYM/sTzcc9ks4LnRH1vdbCwewwBFNYiWdwS11WtVbnZLBvj7WI8L7+n54LN18kfwm42KAU1XlCgJk4W7vAwZdaJwtxUmOD1KLDIDQ41z2XHGN7NCentOTKX/Umu9TjSvzK23Y3bbEHHXB5KeHpBTfQdMDapaafRmGTq00mpLlhffMFRYtCkK8eiqJaFsoRgGe6qReAtv5fAT87A0hkwsHlRymx+5W0NCT6WPUcZHwb34YTLA+WuxSy6pivjvICXFTqJkVe+Hqfmu8HU8SaZQxUS2QxhNSwZC2TUYAIUre5TTGlRCnJ35Rzg1bOcqENmENrjfpAsEudhcg/5VnFsZRWRSNXj5Q5EGu7IS3NKdhxnq2t+Os2bcRalbl5V6LNCbm167crbYyWAKDbIs0jBp29wF2Koru/jCL5tQqVFQQZLYXuSAyMy1aSpJrjA0O73aWzHXbX4pmmYC37pS0KbSRbtEtws5L64FD/bFBi+/OPcRkm2zvqdLy4MaRP27vGBP4IGHE/EVphgKVIpRwWk0Wyz03rFr9uouLu/qOcYwXgB1WUoS/eo/tg0cpe4nLa1oqY5sW7or38G35Jxr2RmDe3Nrj5XIxCdkrYTHrgWPCA+OPwXDNPDvSVs4KlA/fPsQTTpE4H08fNJphsoB2RGlR5OHltPDanRb4+sjSnD//aBxVi4PYuYYkig6P0/33y9ua/cVIYcLQ==",
+    "reqPlain": "{\"moves\":[{\"from\":\"work/a.md\",\"to\":\"work/A.md\"}],\"writes\":[{\"path\":\"inbox/p.md\",\"data\":\"IyBQCg==\",\"hash\":\"38d47cf1b3682cedc0c2220af95b1f31f44163315b773ddc5e1766b34ad761e5\",\"expect\":\"6d2d7259f05c8fda7a176dd68407afee37e181a612a86f505b2750fb2faa16fb\"},{\"path\":\"inbox/q.md\",\"data\":\"UQo=\",\"hash\":\"282f82a2d55dbfe663906eecf403ead5ecad4a750d37f8a09d16d99c2283cd61\",\"expect\":\"deadbeef\"}],\"deletes\":[\"daily/2026-10-08.md\",\"assets/x.bin\"],\"deleteExpect\":{\"daily/2026-10-08.md\":\"e9ae5edfcc59d4f92ab81265a9d6bb9357d4514d6b8e6ad2c492236754a21e3e\",\"assets/x.bin\":\"cafe\"}}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38JkiXfFwM5xuRBPj/ieYIIqfVVmRuh/D7qmpVfgoSwu3a7xupzXM7c9PgDp0gDeIbtoNsSBg0Li86KVZzmoFJMoPcm21tkdOQ9xwL2eYvjI07oPkhjOdvHN3V54ua1x233+7aUxSJeQQ9G4KC6kdz/eyvRPaXkrRxdJuyF57Rg96QZrHNVhba7T/M+G6kDDfAPhN7aPtAng8uoV/foHPOfhBK31MN3QufFkgvCxl2N0VQXmfcCLGCX1oEthNpX9ePdbrvpwiSuULaK3/U0LdXzB8/q+hDX5WfAiNh7YEKrc+X1zLdzVbfHIMibyy7VHsaXugIU/i1sy1b/zK76ho7JGMjDcej8B62LsdxfY3i5A3vGVOuVPsdtO1aBGx5cMWIcmm1KrvqJ5BdqBDzxmbnT7mWqsumC9t5wDQt3ou6sZ1qx7QeYR61SNYW6xr8XTSjobreRiwxO77ilkrSwaPfzSD5n4nLSNB0FFAmbDeGoXq7MhEFsP7aCqO3yEgtNCHDyRm2OnlPTSh03AnNDBocR78p9E4ahCNaW315w6FztKhDKM23WxdcsbZsUAR8CbrzrZoj8",
+    "plain": "{\"manifest\":{\"assets/x.bin\":{\"hash\":\"c73f954a0dcd410afe8d2117ec8a4bef49cf677c60045a5f21acfa2a756ff7d5\",\"size\":3,\"mtime\":0},\"工作/笔记.md\":{\"hash\":\"86071bb0be184e16c7d377ab652460682c8a969931b41a364677edebca19fbf5\",\"size\":12,\"mtime\":0},\"work/A.md\":{\"hash\":\"6d2d7259f05c8fda7a176dd68407afee37e181a612a86f505b2750fb2faa16fb\",\"size\":9,\"mtime\":0}},\"deferred\":[\"inbox/p.md\",\"inbox/q.md\",\"assets/x.bin\"]}"
+   },
+   {
+    "name": "chunk",
+    "method": "POST",
+    "path": "/v1/chunk",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38KnN3F0VaHoI3cDHDI7A3z4Ub0ONZxTEPQaGiXbLgBm9c6lzz3wmQgghAf6QyEpsgpS6/OhKMx67rAlVWIK/0cMd7ewM2pv5jqYlPubqY7fm4=",
+    "reqPlain": "{\"path\":\"assets/x.bin\",\"offset\":1,\"length\":2}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38L6mJaT6N9Q+QQ+ModQyv0wnbvkpOLrscCJLZ2ArG5bw1WqxUatDMzdYrffRezk/BhDWWBh4G7vCsmcKI=",
+    "plain": "{\"data\":\"SU4=\",\"size\":3}"
+   },
+   {
+    "name": "chunk-gone",
+    "method": "POST",
+    "path": "/v1/chunk",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38M8BlktPVWD0oLSncUqNhU5zhrpYelGK3EfoOTm/EzySYJ4FAZjbdIAPr4KtkK2p3IjdIeIDTLpdibusVHcEySTqMYiZal88na3QeO",
+    "reqPlain": "{\"path\":\"gone.md\",\"offset\":0,\"length\":4}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38NYIUUSP8XbZaaAZV7acbRDvqYa6b44mkMT1prcCplazU4246pTEta4FMCEmCC8jq1qvtINlVWzFk=",
+    "plain": "{\"data\":\"\",\"size\":-1}"
+   },
+   {
+    "name": "chunk-bad",
+    "method": "POST",
+    "path": "/v1/chunk",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38O+KoledXhqoK/ckNKY/o+tJ5kU10BZ5dr1MeUIisMZla4VWx4GUP5cIcBR29FlU0jDqr3D4v7leVSvDhxxcwXheBrYBSzlr1nivlUXBgSlPE=",
+    "reqPlain": "{\"path\":\"../escape.md\",\"offset\":0,\"length\":4}",
+    "status": 400,
+    "sealed": "bad path",
+    "plain": "bad path"
+   },
+   {
+    "name": "put-probe",
+    "method": "POST",
+    "path": "/v1/put",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38P0jWwhJ0dYVpbkwWEKpGsMpxq2ypStgUjudpqf3r/NCLTmIZIpWfrYq57nN0S/bTBXH3KlPDFeYEzWm5O1vVhZndCNxX1thU65sKaUcWEhNQamE4mSDeYZQahznH32r6R2sj9xlzlRdcg8rPb0sNlVDzrn6EZD3Otozbzu7cStZC39tMaBqTkn02q3JOvSI/A4j41bcRH6Fgza4PN",
+    "reqPlain": "{\"path\":\"assets/big.txt\",\"hash\":\"787ec76dcafd20c1908eb0936a12f91edd105ab5cd7ecc2b1ae2032648345dff\",\"size\":11,\"offset\":-1}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38Q2d0hTN7zN+U2tHnA+NA2azfa2D7yeMs5SylI4WxOe5go4QLweGi8lPIILRsEXS815XW1Kg3Z2+HYtw==",
+    "plain": "{\"have\":0,\"done\":false}"
+   },
+   {
+    "name": "put-part",
+    "method": "POST",
+    "path": "/v1/put",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38R7CscYoFFBfguTnSxTADQJzo9LyAKc6FjMXPh0k5JcmvXfmGn+ZUGiyUrTEQREKG2VnswG1MchyWNiO7OY1oXIFg8G1Ek1XFyYt6PGUBL8rXDYS8JULQnNb+Em0Hz3Ahw7UvN4jy/tfvYbLDZ0dFLA2JHx2hFf4av+aqkXgC6W1WlqV0tZ6xSJIuR8P6k+opXKU9xI8lXE+34L1yUCbMWWXfZJ/E3RVb2H8L5n0g=",
+    "reqPlain": "{\"path\":\"assets/big.txt\",\"hash\":\"787ec76dcafd20c1908eb0936a12f91edd105ab5cd7ecc2b1ae2032648345dff\",\"size\":11,\"offset\":0,\"data\":\"SEVMTE8=\"}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38SDz4EWSK/fvrPzAXwS4Es8wOa3uZSVxqE/d18lzMDPw9Mi/LmY41wbvEONvQx7anXSZSg4SJ4XcvQJQ==",
+    "plain": "{\"have\":5,\"done\":false}"
+   },
+   {
+    "name": "put-rest",
+    "method": "POST",
+    "path": "/v1/put",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38TJYe72ZMYhj95M2KtpwsL8JQJMZ2TmcH/5NA99R1cgNuUbXftbRUj0pvxCwARqxOeZVz/hCGfu7XPXp7kx4lfFcVzCCdv/h1J9DWa/ntN0zT1KTFZfPnPhPUiHO8Nz70TJeKrHgyNdbN6sq8znfI+U//lqPfi7byLPXwbz+ojcjk5+jlrUnk6lEAZBmi8RKXGLc+mSecHH2xIJFWcFP3IUCqSopgixqu5/XXS8eM=",
+    "reqPlain": "{\"path\":\"assets/big.txt\",\"hash\":\"787ec76dcafd20c1908eb0936a12f91edd105ab5cd7ecc2b1ae2032648345dff\",\"size\":11,\"offset\":5,\"data\":\"IFdPUkxE\"}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38UQXzGIPqFxv2ifE2DkqGoNk8iS553xtjd9QFBhO8Y29UT/qO7KZsrS/wo8uxTrPE3e3H5v1yWwnmHjg==",
+    "plain": "{\"have\":11,\"done\":true}"
+   },
+   {
+    "name": "put-damaged",
+    "method": "POST",
+    "path": "/v1/put",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38VAkftSrNFE8Mb9bfK8Vck22yA822jr9XFn6rlGgUgAJzc1ukuLHO6314zO0loP3QwTxR0rJaemiu+0qtBldq7nqsMduW6H1U6V2Ub5ogLAyRva0sUcP6EPXBHF53QJFDZcIJY2R3hyX/bS8X94K+BDPzwNuo7yzKBktwqyWrF6xMD8qMu/y4UPvx/UPVdK0yi4vMXCQzClCprIqC5VWPjV1zT1Dvc1D4W",
+    "reqPlain": "{\"path\":\"assets/dmg.txt\",\"hash\":\"71f3e86c42376ed1c9583f0117fad889f5139926594992b3f573e17939cb038f\",\"size\":3,\"offset\":0,\"data\":\"UVFR\"}",
+    "status": 422,
+    "sealed": "upload damaged — starting over",
+    "plain": "upload damaged — starting over"
+   },
+   {
+    "name": "put-expect",
+    "method": "POST",
+    "path": "/v1/put",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38WUoe7I35pAePamV5a9vrzksD7ClT4dTMY+nhpQg9CPmu040oqFD+TM4I/m3I4JP7rh7HrCtNwFXYZmRNNUVizlGxw7buXpeaHP/OGLSsXWzwUM+zDJkjQFsDKIR25g0AhfnyP0OY9ZTQCNEA3lpEE4oCeLPpVDCIDzSZ/yfb8X0C6MPqLTDnyvB5UngATanYeT39BUvhT3taZIpmiontBxcAXxx2bChw/R4YKanAiXMstfxQ5AFeJ",
+    "reqPlain": "{\"path\":\"work/a.md\",\"hash\":\"2c85ab0700b597297552509665d1f5a95111d16c5416fdc88d5bb85fcf4d0017\",\"size\":6,\"offset\":0,\"data\":\"bW92ZWQK\",\"expect\":\"cafe\"}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38X6q9QwAQ+dNEPgWrr+yPc90DdP6u4QSCIusfcmybZJuVIIS9JQZY6ZZcl1Q8il9olGL9T+viwP7XaEtNZj6QLEwZHXRLaxGnILQ==",
+    "plain": "{\"have\":6,\"done\":true,\"deferred\":true}"
+   },
+   {
+    "name": "progress",
+    "method": "POST",
+    "path": "/v1/progress",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38YM0KclDzI1Eh5wcemcWTrDX6/GiXf/02JO6q2LsEedkivPm8WFS8Fn3y+l+hPuWI8EBNOtzX77BjO29oXA9HpW5X7t+6gbOUw4BhbR/W8kSof2Ws2DT2jio4X1ZosBs350O82Qbhq6cixtFK9f6ojWkfGk5R7QfgHyLNWtmOWXV2QJ65linQBG5ROzPNE0b2k1F5VUu1hEj3lCJvyS9nIEi3paiZvQs4Xxi88HX7kRZf7u6pCBA==",
+    "reqPlain": "{\"progress\":{\"stage\":\"downloading\",\"done\":1,\"total\":2,\"bytesDone\":0,\"bytesTotal\":0,\"current\":\"work/a.md\",\"startedAt\":0,\"stageAt\":0,\"sentAt\":1000}}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38ZkDREvuAwYW+i9DxwFR4Ve5m6seCTYo1EYsCohWc6iwhizgr+9Q==",
+    "plain": "{}"
+   },
+   {
+    "name": "done",
+    "method": "POST",
+    "path": "/v1/done",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38ajmWn5RPw39Bn7ay/B+9hJfL1PvrRhxR7pOAF3+qgJ3MHxves3vuqc0MURBV7ViHzMaC8VOd1Fk10VkXYkKljOOr5KM1XgtbpM0lQGMiXHS7yP7kkTULHy9paAXDKYpqZBFouvXysy4H7w2t0RZNJnhMAMaJMqWTEBz8vqgMucM39RBTdzMHgZQ==",
+    "reqPlain": "{\"summary\":{\"at\":999,\"ms\":1234,\"pulled\":2,\"pushed\":1,\"merged\":0,\"moved\":0,\"deleted\":0,\"conflicts\":0}}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38bdchK/cTWM82JkhLnSrVpIC2Q92s7RpZgGM2hD8vOaKlOxcGBbg==",
+    "plain": "{}"
+   },
+   {
+    "name": "done-bare",
+    "method": "POST",
+    "path": "/v1/done",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38cOUJ+pv1AXS97k9I0J7YEYLZSQG5vkLmktA+RHykDyXsdE5Xmjw==",
+    "reqPlain": "{}",
+    "status": 200,
+    "sealed": "f39/f39/f39/f39/f39/f39/f39/f38dPxn7+ZkxP31kk7TNzndU5s2Z7y1WdY9ab97zGE+sSvlxM5DlMw==",
+    "plain": "{}"
+   },
+   {
+    "name": "method-405",
+    "method": "DELETE",
+    "path": "/v1/manifest",
+    "peer": "phone-abcdef12",
+    "req": "",
+    "reqPlain": "",
+    "status": 405,
+    "sealed": "method",
+    "plain": "method"
+   },
+   {
+    "name": "peer-400",
+    "method": "POST",
+    "path": "/v1/manifest",
+    "peer": "short",
+    "req": "",
+    "reqPlain": "",
+    "status": 400,
+    "sealed": "peer",
+    "plain": "peer"
+   },
+   {
+    "name": "unknown-peer-401",
+    "method": "POST",
+    "path": "/v1/manifest",
+    "peer": "other-phone-123",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38fzBzmwf4wGhAX24s1GAKyfjCgm1HAh6aade4AUmwQlfoc4n2m1g==",
+    "reqPlain": "{}",
+    "status": 401,
+    "sealed": "unknown peer",
+    "plain": "unknown peer"
+   },
+   {
+    "name": "not-found-404",
+    "method": "POST",
+    "path": "/v1/nope",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38hnzcG1mrlKuwsnSqlJXRbWe6yYA0vtfI3MCu3J2nrYT8AphQGIg==",
+    "reqPlain": "{}",
+    "status": 404,
+    "sealed": "not found",
+    "plain": "not found"
+   },
+   {
+    "name": "stale-401",
+    "method": "POST",
+    "path": "/v1/manifest",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38ig3FGL1R8fj7u+22xE51b9CeIRUCuxO8z4ThbHBiAFXxMcLGnzjC2cA==",
+    "reqPlain": "{}",
+    "status": 401,
+    "sealed": "stale",
+    "plain": "stale"
+   },
+   {
+    "name": "bad-seal-401",
+    "method": "POST",
+    "path": "/v1/manifest",
+    "peer": "phone-abcdef12",
+    "req": "f39/f39/f39/f39/f39/f39/f39/f38jjhghQRTwUlFk0YXg+SBdp8ZPFO/3IywzijcwDbCSdrX6/NW9tA==",
+    "reqPlain": "{}",
+    "status": 401,
+    "sealed": "bad seal",
+    "plain": "bad seal"
+   }
+  ],
+  "changed": [
+   "work/a.md",
+   "work/A.md",
+   "daily/2026-10-08.md",
+   "assets/big.txt"
+  ]
+ }
+}

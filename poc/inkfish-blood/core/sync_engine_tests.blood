@@ -336,7 +336,7 @@ pub layer SyncFs.Mem(st: view std.sync.Shared<std.sync.Mutex<SyncMemStore>>): Sy
     fn remove(path: str) -> bool fails { std.sys.IoError } {
         return std.sync.Shared.with_mutex(st, { s =>
             let had = std.Map.contains_str(s.files, path)
-            let _ = std.Map.remove(mut s.files, path.clone())
+            let _ = std.Map.shift_remove(mut s.files, path.clone())
             if had { s.trashed.push(path.clone()) }
             return true
         })
@@ -345,7 +345,7 @@ pub layer SyncFs.Mem(st: view std.sync.Shared<std.sync.Mutex<SyncMemStore>>): Sy
         return std.sync.Shared.with_mutex(st, { s =>
             match std.Map.lookup_str(s.files, from.clone()) {
                 Option.Some(d) => {
-                    let _ = std.Map.remove(mut s.files, from)
+                    let _ = std.Map.shift_remove(mut s.files, from)
                     std.Map.put(mut s.files, to.clone(), d)
                     std.Map.put(mut s.mtimes, to.clone(), s.tick)
                     s.tick += 1u64
@@ -397,7 +397,7 @@ pub layer SyncFs.Ci(st: view std.sync.Shared<std.sync.Mutex<SyncCiStore>>): Sync
                 Option.Some(e) => s.trashed.push(e.path.clone()),
                 Option.None => ()
             }
-            let _ = std.Map.remove(mut s.entries, std.text.lower(path))
+            let _ = std.Map.shift_remove(mut s.entries, std.text.lower(path))
             return true
         })
     }
@@ -406,7 +406,7 @@ pub layer SyncFs.Ci(st: view std.sync.Shared<std.sync.Mutex<SyncCiStore>>): Sync
             match std.Map.lookup_str(s.entries, std.text.lower(from.clone())) {
                 Option.Some(e) => {
                     let d = e.data.clone()
-                    let _ = std.Map.remove(mut s.entries, std.text.lower(from))
+                    let _ = std.Map.shift_remove(mut s.entries, std.text.lower(from))
                     // resolve(b) with the last segment taken from b
                     let b_segs = std.text.split(to, "/")
                     let resolved = sync_ci_resolve(s.entries, to.clone())

@@ -6,7 +6,6 @@ Workspace {
     // `pty` is a DIRECT dep of inkfish_mac (its allow_ffi lives on the Dep
     // edge), so it gets no grant here.
     grants: [
-        Grant { via: ["ui.terminal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["ui.terminal", "http", "schedule"], caps: [.Clock] }
         Grant { via: ["ui.terminal", "http", "tls"], caps: [.Fs] }
         Grant { via: ["ui.terminal", "http", "tls.io"], caps: [.Fs, .Net] }

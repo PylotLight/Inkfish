@@ -1,0 +1,2493 @@
+/// Sync wire — protocol v1 over HTTP, ported from `src/shared/sync/`
+/// (compat.ts, progress.ts, log.ts, server.ts, client.ts) for L4d.
+///
+/// The Mac side is a transport-agnostic handler (`sync_wire_handle`): feed it
+/// method, path, peer header, body text and peer-meta; it returns status +
+/// body, sealing every reply under the phone's pairing key (L4a codec). The
+/// `SyncWireApp` http.App layer wraps it for `http.serve_on`; the phone side
+/// is `SyncWireFetch` (the oracle's injected `fetch`) + `SyncRemote.Http`,
+/// which implements the engine's `SyncRemote` service over the wire — so the
+/// L4c engine runs against a real Mac handler unchanged.
+///
+/// Parity vectors: fixtures/sync/wire_vectors.json (capture_wire.ts) —
+/// compat/progress/log pure helpers and every endpoint's request + response
+/// JSON through the real `createHandler` (fixed key/nonce/clock).
+///
+/// Gaps vs the oracle (recorded, not silently fixed):
+/// - Discovery probes sequentially instead of in parallel with abort: the
+///   results and probe outcomes match; wall time does not (the oracle's
+///   32-worker sweep cancels in-flight probes; a port sweep runs to found).
+/// - `progressPoster`'s background timer becomes a throttle check on post:
+///   at most one request per `every_ms`, newest wins, last one always lands;
+///   there is no timer-driven re-send between posts (flush covers it).
+/// - The server's promise lock (one writer at a time) is implicit: the http
+///   reactor dispatches one request per turn on its thread, so applies never
+///   interleave.
+/// - `SyncRemote.Http` errors surface as `std.sys.IoError` (the trait's fails
+///   row): the HTTP status rides `IoError.path`, the kind is `Other{code}`;
+///   retryability is decided inside the layer before anything surfaces.
+/// - peer-name / error-message caps count BYTES (UTF-16 units in TS).
+/// - `readRange` (optional server-side range read) falls back to read+slice,
+///   exactly like the oracle's fallback path.
+namespace inkfish_core
+
+// ---------------------------------------------------------------------------
+// compat (compat.ts): the protocol handshake
+// ---------------------------------------------------------------------------
+
+pub const SYNC_PROTOCOL_HEADER: str = "x-inkfish-protocol"
+pub const SYNC_MIN_PEER_HEADER: str = "x-inkfish-min-peer"
+/// HTTP status the Mac answers with when the two sides can't talk.
+pub const SYNC_INCOMPATIBLE_STATUS: u16 = 426u16
+
+/// Which app needs updating (the oracle's `Side`; `SyncSide` in
+/// sync_renames.blood is the rename local/remote side — a different thing).
+@derive(std.Copy, std.Eq)
+pub enum SyncAppSide {
+    Mac
+    Phone
+}
+
+/// - `Ok`: talk
+/// - `PeerOutdated`: the other side is older than we accept → update THEM
+/// - `SelfOutdated`: the other side needs a newer us → update US
+@derive(std.Copy, std.Eq)
+pub enum SyncCompatKind {
+    Ok
+    PeerOutdated
+    SelfOutdated
+}
+
+@derive(std.Copy)
+pub struct SyncPeerVersion {
+    pub protocol: u64
+    pub min_peer: u64
+}
+
+/// This build's advertised version (protocol.ts PROTOCOL/MIN_PEER).
+pub const SYNC_SELF_VERSION: SyncPeerVersion = SyncPeerVersion { protocol: SYNC_PROTOCOL, min_peer: SYNC_MIN_PEER }
+
+/// A header value (or any loose wire value) → an integer ≥ 1, or None for
+/// garbage. The oracle's `int()`: trims, requires an integer ≥ 1.
+pub fn sync_int_header(v: Option<str>) -> Option<u64> {
+    match v {
+        Option.None => Option.None,
+        Option.Some(s) => {
+            let t = std.text.trim(s)
+            if t.len() == 0u64 { return Option.None }
+            let n = std.text.parse_u64(t) catch {
+                std.Malformed => return Option.None,
+                std.Overflow => return Option.Some(0xFFFFFFFFFFFFFFFFu64),
+            }
+            if n < 1u64 { Option.None } else { Option.Some(n) }
+        }
+    }
+}
+
+/// Normalize whatever a peer told us (hello JSON fields, headers, nothing at
+/// all). Missing / garbage → protocol 1. `legacy_v` is the pre-handshake
+/// hello field; an explicit protocol wins over it.
+pub fn sync_peer_version_of(protocol: Option<u64>, min_peer: Option<u64>, legacy_v: Option<u64>) -> SyncPeerVersion {
+    let p = match protocol {
+        Option.Some(v) => v,
+        Option.None => match legacy_v {
+            Option.Some(v) => v,
+            Option.None => 1u64,
+        },
+    }
+    SyncPeerVersion { protocol: p, min_peer: match min_peer { Option.Some(v) => v, Option.None => 1u64 } }
+}
+
+/// The header-string form (client POST headers).
+pub fn sync_peer_version_of_headers(protocol: Option<str>, min_peer: Option<str>, legacy_v: Option<str>) -> SyncPeerVersion {
+    sync_peer_version_of(sync_int_header(protocol), sync_int_header(min_peer), sync_int_header(legacy_v))
+}
+
+pub fn sync_compat_of(self_v: SyncPeerVersion, peer_v: SyncPeerVersion) -> SyncCompatKind {
+    if peer_v.protocol < self_v.min_peer { return SyncCompatKind.PeerOutdated }
+    if self_v.protocol < peer_v.min_peer { return SyncCompatKind.SelfOutdated }
+    return SyncCompatKind.Ok
+}
+
+/// Which app needs updating, seen from `side`'s side (None = compatible).
+pub fn sync_outdated_app(side: SyncAppSide, c: SyncCompatKind) -> Option<SyncAppSide> {
+    if c is SyncCompatKind.Ok { return Option.None }
+    let other = match side { SyncAppSide.Mac => SyncAppSide.Phone, SyncAppSide.Phone => SyncAppSide.Mac }
+    match c {
+        SyncCompatKind.PeerOutdated => Option.Some(other),
+        SyncCompatKind.SelfOutdated => Option.Some(side),
+        SyncCompatKind.Ok => Option.None,
+    }
+}
+
+/// Short badge text: "update phone" / "update Mac".
+pub fn sync_update_label(app: SyncAppSide) -> str {
+    match app { SyncAppSide.Mac => "update Mac", SyncAppSide.Phone => "update phone" }
+}
+
+/// Body of a 426: `incompatible:<app>:<detail>` so the phone knows which side
+/// to blame.
+pub fn sync_incompatible_body(app: SyncAppSide, mac: SyncPeerVersion, phone: SyncPeerVersion) -> str {
+    let head = match app { SyncAppSide.Mac => "incompatible:mac:", SyncAppSide.Phone => "incompatible:phone:" }
+    let mid = std.text.concat(
+        "mac v",
+        std.text.concat(
+            "${mac.protocol}",
+            std.text.concat(
+                " (needs phone ≥v",
+                std.text.concat(
+                    "${mac.min_peer}), phone v",
+                    std.text.concat(
+                        "${phone.protocol}",
+                        std.text.concat(" (needs mac ≥v", std.text.concat("${phone.min_peer}", ")")),
+                    ),
+                ),
+            ),
+        ),
+    )
+    return std.text.concat(head, mid)
+}
+
+pub fn sync_parse_incompatible(body: str) -> Option<SyncAppSide> {
+    let trimmed = std.text.trim(body)
+    if std.text.starts_with(trimmed, "incompatible:mac:") { return Option.Some(SyncAppSide.Mac) }
+    if std.text.starts_with(trimmed, "incompatible:phone:") { return Option.Some(SyncAppSide.Phone) }
+    return Option.None
+}
+
+/// SyncIncompatible's message: which app to update, with the version detail.
+pub fn sync_incompatible_message(app: SyncAppSide, detail: str) -> str {
+    let head = match app {
+        SyncAppSide.Mac => "Update Inkfish on the Mac to keep syncing",
+        SyncAppSide.Phone => "Update Inkfish on this phone to keep syncing",
+    }
+    if detail.len() == 0u64 { return head }
+    return std.text.concat(head, std.text.concat(" (", std.text.concat(detail, ")")))
+}
+
+// ---------------------------------------------------------------------------
+// progress (progress.ts): display helpers for a running / finished sync
+// ---------------------------------------------------------------------------
+
+pub const SYNC_RUNS_CAP: u64 = 10u64
+
+/// The wire/log stage set — includes `finding` (the platform's discovery
+/// phase), which the engine's `SyncStage` (L4c) starts after.
+@derive(std.Copy, std.Eq, std.Default)
+pub enum SyncWireStage {
+    Finding
+    @std.Default(default) Comparing
+    Downloading
+    Applying
+    Uploading
+    Done
+}
+
+pub fn sync_wire_stage_str(s: SyncWireStage) -> str {
+    match s {
+        SyncWireStage.Finding => "finding",
+        SyncWireStage.Comparing => "comparing",
+        SyncWireStage.Downloading => "downloading",
+        SyncWireStage.Applying => "applying",
+        SyncWireStage.Uploading => "uploading",
+        SyncWireStage.Done => "done",
+    }
+}
+
+pub fn sync_wire_stage_from_str(s: str) -> Option<SyncWireStage> {
+    if s == "finding" { return Option.Some(SyncWireStage.Finding) }
+    if s == "comparing" { return Option.Some(SyncWireStage.Comparing) }
+    if s == "downloading" { return Option.Some(SyncWireStage.Downloading) }
+    if s == "applying" { return Option.Some(SyncWireStage.Applying) }
+    if s == "uploading" { return Option.Some(SyncWireStage.Uploading) }
+    if s == "done" { return Option.Some(SyncWireStage.Done) }
+    return Option.None
+}
+
+impl std.Json for SyncWireStage {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, sync_wire_stage_str(x))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SyncWireStage fails { std.json.Bad } {
+        let s = std.json.get_str(bytes, mut at)?
+        match sync_wire_stage_from_str(s) {
+            Option.Some(v) => v,
+            Option.None => fail std.json.Bad { at: at, field: Option.None, expected: "stage", found: .Str },
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SyncWireStage fails { std.json.Bad } {
+        let _ = depth
+        return SyncWireStage.from_json(bytes, mut at)?
+    }
+    fn absent() -> SyncWireStage fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: Option.None, expected: "stage", found: .Missing }
+    }
+}
+
+/// One finished session, as the phone reports it to the Mac (`/v1/done`) and
+/// keeps in its own log.
+@derive(std.Json, std.Default)
+pub struct SyncPeerRun {
+    pub at: u64,
+    pub ms: u64,
+    pub pulled: u64,
+    pub pushed: u64,
+    pub merged: u64,
+    pub moved: u64,
+    pub deleted: u64,
+    pub conflicts: u64,
+    @std.Json(omit_empty: true) pub error: Option<str>,
+}
+
+/// The wire form of a progress post: `SyncProgress` + `sentAt` (the phone's
+/// clock, so the Mac can re-base times).
+@derive(std.Json)
+pub struct SyncProgressWire {
+    pub stage: SyncWireStage,
+    pub done: u64,
+    pub total: u64,
+    @std.Json(rename: "bytesDone") pub bytes_done: u64,
+    @std.Json(rename: "bytesTotal") pub bytes_total: u64,
+    @std.Json(omit_empty: true) pub current: Option<str>,
+    @std.Json(rename: "startedAt") pub started_at: u64,
+    @std.Json(rename: "stageAt") pub stage_at: u64,
+    @std.Json(rename: "sentAt", omit_empty: true) pub sent_at: Option<u64>,
+}
+
+/// Live progress as the Mac last heard it (`at` = when it arrived).
+pub struct SyncLiveProgress {
+    pub stage: SyncWireStage,
+    pub done: u64,
+    pub total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub current: Option<str>,
+    pub started_at: u64,
+    pub stage_at: u64,
+    pub at: u64,
+}
+
+pub fn sync_stage_label(s: SyncWireStage) -> str {
+    match s {
+        SyncWireStage.Finding => "finding Mac",
+        SyncWireStage.Comparing => "comparing",
+        SyncWireStage.Downloading => "downloading",
+        SyncWireStage.Applying => "applying",
+        SyncWireStage.Uploading => "uploading",
+        SyncWireStage.Done => "done",
+    }
+}
+
+/// 0–100 for a transfer stage (bytes when known, else files), None when
+/// there's nothing to count.
+pub fn sync_percent(done: u64, total: u64, bytes_done: u64, bytes_total: u64) -> Option<u64> {
+    if bytes_total > 0u64 {
+        let v = (bytes_done.saturating_mul(100u64)) / bytes_total
+        return Option.Some(std.num.min<u64>(v, 100u64))
+    }
+    if total > 0u64 {
+        let v = (done.saturating_mul(100u64)) / total
+        return Option.Some(std.num.min<u64>(v, 100u64))
+    }
+    return Option.None
+}
+
+pub fn sync_percent_progress(p: view SyncLiveProgress) -> Option<u64> {
+    sync_percent(p.done, p.total, p.bytes_done, p.bytes_total)
+}
+
+/// Rough time left in the current stage from its rate so far; None until
+/// there's enough to go on (≥1500 ms elapsed, 0 < pct < 100).
+pub fn sync_eta_ms(p: view SyncLiveProgress, now: u64) -> Option<u64> {
+    let since = p.stage_at
+    let elapsed = now.saturating_sub(since)
+    let pct = match sync_percent_progress(p) {
+        Option.None => return Option.None,
+        Option.Some(v) => v,
+    }
+    if pct == 0u64 || pct >= 100u64 || elapsed < 1500u64 { return Option.None }
+    let eta = (elapsed.saturating_mul(100u64 - pct) + pct / 2u64) / pct
+    return Option.Some(eta)
+}
+
+pub fn sync_mb(bytes: u64) -> str {
+    let mib = 1048576u64
+    if bytes < mib {
+        let kb = (bytes + 512u64) / 1024u64
+        let kb1 = std.num.max<u64>(kb, 1u64)
+        return std.text.concat("${kb1}", " KB")
+    }
+    if bytes < 10u64 * mib {
+        let tenths = (bytes.saturating_mul(10u64) + mib / 2u64) / mib
+        return std.text.concat("${tenths / 10u64}", std.text.concat(".", std.text.concat("${tenths % 10u64}", " MB")))
+    }
+    let mbv = (bytes + mib / 2u64) / mib
+    return std.text.concat("${mbv}", " MB")
+}
+
+pub fn sync_secs(ms: u64) -> str {
+    if ms < 1000u64 {
+        let tenths = (ms + 50u64) / 100u64
+        if tenths % 10u64 == 0u64 { return std.text.concat("${tenths / 10u64}", "s") }
+        return std.text.concat("${tenths / 10u64}", std.text.concat(".", std.text.concat("${tenths % 10u64}", "s")))
+    }
+    if ms < 60_000u64 {
+        let tenths = (ms + 50u64) / 100u64
+        if tenths % 10u64 == 0u64 { return std.text.concat("${tenths / 10u64}", "s") }
+        return std.text.concat("${tenths / 10u64}", std.text.concat(".", std.text.concat("${tenths % 10u64}", "s")))
+    }
+    let m = ms / 60_000u64
+    let s = ((ms % 60_000u64) + 500u64) / 1000u64
+    return std.text.concat("${m}", std.text.concat("m ", std.text.concat("${s}", "s")))
+}
+
+/// "downloading 120 of 400 · 3.1 of 9.8 MB · ~12s left"
+pub fn sync_progress_line(p: view SyncLiveProgress, now: u64) -> str {
+    let is_transfer = p.stage is SyncWireStage.Downloading || p.stage is SyncWireStage.Uploading
+    let head = sync_stage_label(p.stage)
+    let rest = Vec.new<str>()
+    if is_transfer && p.total > 0u64 {
+        head = std.text.concat(head, std.text.concat(" ", std.text.concat("${p.done}", std.text.concat(" of ", "${p.total}"))))
+        if p.bytes_total > 262_144u64 {
+            rest.push(std.text.concat(sync_mb(p.bytes_done), std.text.concat(" of ", sync_mb(p.bytes_total))))
+        }
+        match sync_eta_ms(p, now) {
+            Option.Some(eta) => rest.push(std.text.concat("~", std.text.concat(sync_secs(eta), " left"))),
+            Option.None => (),
+        }
+    }
+    let out = head
+    let i = 0u64
+    while i < rest.len() {
+        out = std.text.concat(out, std.text.concat(" · ", rest[i].clone()))
+        i += 1u64
+    }
+    return out
+}
+
+/// Header-sized: "42%", "3/10", or the stage.
+pub fn sync_progress_short(p: view SyncLiveProgress) -> str {
+    let is_transfer = p.stage is SyncWireStage.Downloading || p.stage is SyncWireStage.Uploading
+    if is_transfer {
+        match sync_percent_progress(p) {
+            Option.Some(pct) => return std.text.concat("${pct}", "%"),
+            Option.None => (),
+        }
+    }
+    return sync_stage_label(p.stage)
+}
+
+/// One engine report → a session row for the log / done summary.
+pub fn sync_run_from_report(r: view SyncReport, at: u64, ms: u64) -> SyncPeerRun {
+    SyncPeerRun {
+        at,
+        ms,
+        pulled: r.pulled,
+        pushed: r.pushed,
+        merged: r.merged,
+        moved: r.moved,
+        deleted: r.deleted,
+        conflicts: r.conflicts.len(),
+        error: Option.None,
+    }
+}
+
+/// "↓12 ↑3 · 2 moved · 1 conflict · 4.2s" or "failed: …"
+pub fn sync_run_line(r: view SyncPeerRun) -> str {
+    match r.error {
+        Option.Some(e) => return std.text.concat("failed: ", e),
+        Option.None => (),
+    }
+    let head_parts = Vec.new<str>()
+    if r.pulled > 0u64 { head_parts.push(std.text.concat("↓", "${r.pulled}")) }
+    if r.pushed > 0u64 { head_parts.push(std.text.concat("↑", "${r.pushed}")) }
+    let head = ""
+    let hi = 0u64
+    while hi < head_parts.len() {
+        if hi > 0u64 { head = std.text.concat(head, " ") }
+        head = std.text.concat(head, head_parts[hi].clone())
+        hi += 1u64
+    }
+    let rest = Vec.new<str>()
+    if r.merged > 0u64 { rest.push(std.text.concat("${r.merged}", " merged")) }
+    if r.moved > 0u64 { rest.push(std.text.concat("${r.moved}", " moved")) }
+    if r.deleted > 0u64 { rest.push(std.text.concat("${r.deleted}", " deleted")) }
+    if r.conflicts > 0u64 {
+        rest.push(std.text.concat("${r.conflicts}", if r.conflicts == 1u64 { " conflict" } else { " conflicts" }))
+    }
+    let body = head
+    let ri = 0u64
+    while ri < rest.len() {
+        body = if body.len() == 0u64 { rest[ri].clone() } else { std.text.concat(body, std.text.concat(" · ", rest[ri].clone())) }
+        ri += 1u64
+    }
+    if body.len() == 0u64 { body = "nothing to do" }
+    return std.text.concat(body, std.text.concat(" · ", sync_secs(r.ms)))
+}
+
+/// Runs kept per device.
+pub fn sync_push_run(runs: [SyncPeerRun], move r: SyncPeerRun) -> Vec<SyncPeerRun> {
+    let next = Vec.new<SyncPeerRun>()
+    let i = 0u64
+    while i < runs.len() {
+        next.push(runs[i].clone())
+        i += 1u64
+    }
+    next.push(r)
+    if next.len() > SYNC_RUNS_CAP {
+        let trimmed = Vec.new<SyncPeerRun>()
+        let start = next.len() - SYNC_RUNS_CAP
+        let j = start
+        while j < next.len() {
+            trimmed.push(next[j].clone())
+            j += 1u64
+        }
+        return trimmed
+    }
+    return next
+}
+
+/// Sanitize a run that came over the wire (never trust shapes from the
+/// network). `x` is the decoded `summary` member.
+priv fn sync_json_get(x: view std.json.Value, k: str) -> Option<std.json.Value> {
+    try { Option.Some(std.json.Value.get(x, k)?) } catch { std.NotFound => Option.None }
+}
+
+priv fn sync_json_num(x: view std.json.Value, k: str) -> u64 {
+    let v = match sync_json_get(x, k) {
+        Option.None => return 0u64,
+        Option.Some(v) => v,
+    }
+    match v.as_i64() {
+        Option.Some(i) => if i >= 0i64 { i.to_u64() } else { 0u64 },
+        Option.None => 0u64,
+    }
+}
+
+priv fn sync_json_str_cap(x: view std.json.Value, k: str, cap: u64) -> Option<str> {
+    let v = match sync_json_get(x, k) {
+        Option.None => return Option.None,
+        Option.Some(v) => v,
+    }
+    match v.as_str() {
+        Option.Some(s) => if s.len() > 0u64 { Option.Some(sync_cap_str(s, cap)) } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+pub fn sync_clean_run(x: view std.json.Value, now: u64) -> Option<SyncPeerRun> {
+    if !x.is_object() { return Option.None }
+    let at_raw = sync_json_num(x, "at")
+    let diff = if now >= at_raw { now - at_raw } else { at_raw - now }
+    let at = if at_raw != 0u64 && diff < 86_400_000u64 { at_raw } else { now }
+    return Option.Some(SyncPeerRun {
+        at,
+        ms: sync_json_num(x, "ms"),
+        pulled: sync_json_num(x, "pulled"),
+        pushed: sync_json_num(x, "pushed"),
+        merged: sync_json_num(x, "merged"),
+        moved: sync_json_num(x, "moved"),
+        deleted: sync_json_num(x, "deleted"),
+        conflicts: sync_json_num(x, "conflicts"),
+        error: sync_json_str_cap(x, "error", 200u64),
+    })
+}
+
+/// Sanitize a progress post that came over the wire. Times are re-based on
+/// our clock (the phone's may be skewed): keep only the durations.
+pub fn sync_clean_progress(x: view std.json.Value, now: u64) -> Option<SyncLiveProgress> {
+    if !x.is_object() { return Option.None }
+    let stage_v = match sync_json_get(x, "stage") {
+        Option.None => return Option.None,
+        Option.Some(v) => v,
+    }
+    let stage_str = match stage_v.as_str() {
+        Option.Some(s) => s,
+        Option.None => return Option.None,
+    }
+    let stage = match sync_wire_stage_from_str(stage_str) {
+        Option.Some(s) => s,
+        Option.None => return Option.None,
+    }
+    let sent_raw = sync_json_num(x, "sentAt")
+    let sent = if sent_raw == 0u64 { now } else { sent_raw }
+    return Option.Some(SyncLiveProgress {
+        stage,
+        done: sync_json_num(x, "done"),
+        total: sync_json_num(x, "total"),
+        bytes_done: sync_json_num(x, "bytesDone"),
+        bytes_total: sync_json_num(x, "bytesTotal"),
+        current: sync_json_str_cap(x, "current", 300u64),
+        started_at: sync_rebase_ms(sync_json_num(x, "startedAt"), now, sent),
+        stage_at: sync_rebase_ms(sync_json_num(x, "stageAt"), now, sent),
+        at: now,
+    })
+}
+
+/// Re-base a phone time on our clock: keep the duration before `sent`,
+/// anchored at `now`. Zero times become `now`.
+priv fn sync_rebase_ms(t: u64, now: u64, sent: u64) -> u64 {
+    if t == 0u64 { now } else { now.saturating_sub(sent.saturating_sub(t)) }
+}
+
+/// First `cap` units, capped — safe to persist and render.
+pub fn sync_cap_str(move s: str, cap: u64) -> str {
+    if s.len() <= cap { return s }
+    return s[0..cap].clone()
+}
+
+// ---------------------------------------------------------------------------
+// log (log.ts): sync history entries, one per session / notable event
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Default)
+pub enum SyncLogKind {
+    @std.Default(default) Sync
+    Apply
+    Heal
+    Hold
+    Error
+}
+
+pub fn sync_log_kind_str(k: SyncLogKind) -> str {
+    match k {
+        SyncLogKind.Sync => "sync",
+        SyncLogKind.Apply => "apply",
+        SyncLogKind.Heal => "heal",
+        SyncLogKind.Hold => "hold",
+        SyncLogKind.Error => "error",
+    }
+}
+
+pub fn sync_log_kind_from_str(s: str) -> Option<SyncLogKind> {
+    if s == "sync" { return Option.Some(SyncLogKind.Sync) }
+    if s == "apply" { return Option.Some(SyncLogKind.Apply) }
+    if s == "heal" { return Option.Some(SyncLogKind.Heal) }
+    if s == "hold" { return Option.Some(SyncLogKind.Hold) }
+    if s == "error" { return Option.Some(SyncLogKind.Error) }
+    return Option.None
+}
+
+impl std.Json for SyncLogKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, sync_log_kind_str(x))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SyncLogKind fails { std.json.Bad } {
+        let s = std.json.get_str(bytes, mut at)?
+        match sync_log_kind_from_str(s) {
+            Option.Some(v) => v,
+            Option.None => fail std.json.Bad { at: at, field: Option.None, expected: "kind", found: .Str },
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SyncLogKind fails { std.json.Bad } {
+        let _ = depth
+        return SyncLogKind.from_json(bytes, mut at)?
+    }
+    fn absent() -> SyncLogKind fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: Option.None, expected: "kind", found: .Missing }
+    }
+}
+
+/// Per-stage elapsed milliseconds for the most recent session represented by
+/// a log row (`Partial<Record<stage, number>>`, `done` excluded).
+@derive(std.Json, std.Default)
+pub struct SyncStageMs {
+    @std.Json(omit_empty: true) pub finding: Option<u64>,
+    @std.Json(omit_empty: true) pub comparing: Option<u64>,
+    @std.Json(omit_empty: true) pub downloading: Option<u64>,
+    @std.Json(omit_empty: true) pub applying: Option<u64>,
+    @std.Json(omit_empty: true) pub uploading: Option<u64>,
+}
+
+@derive(std.Json, std.Default)
+pub struct SyncLogEntry {
+    /// epoch ms
+    pub at: u64,
+    /// peer device name ('' for local-only events like a heal)
+    pub peer: str,
+    pub kind: SyncLogKind,
+    @std.Json(omit_empty: true) pub pulled: Option<u64>,
+    @std.Json(omit_empty: true) pub pushed: Option<u64>,
+    @std.Json(omit_empty: true) pub merged: Option<u64>,
+    @std.Json(omit_empty: true) pub conflicts: Option<Vec<str>>,
+    @std.Json(omit_empty: true) pub deleted: Option<u64>,
+    @std.Json(omit_empty: true) pub moved: Option<u64>,
+    /// wall time of the session
+    @std.Json(omit_empty: true) pub ms: Option<u64>,
+    @std.Json(rename: "stageMs", omit_empty: true) pub stage_ms: Option<SyncStageMs>,
+    /// human detail — error message, hold reason, heal summary
+    @std.Json(omit_empty: true) pub message: Option<str>,
+    /// Mac `apply` rows: files changed (summed when rows collapse).
+    @std.Json(omit_empty: true) pub files: Option<u64>,
+    /// How many back-to-back sessions this row stands for (collapsed).
+    @std.Json(omit_empty: true) pub repeat: Option<u64>,
+}
+
+/// Back-to-back rows from the same peer within this window collapse into one.
+pub const SYNC_COLLAPSE_MS: u64 = 300_000u64
+pub const SYNC_LOG_CAP: u64 = 100u64
+
+pub fn sync_log_is_noop(e: view SyncLogEntry) -> bool {
+    let c = match e.conflicts { Option.Some(v) => v.len(), Option.None => 0u64 }
+    return e.pulled is Option.None && e.pushed is Option.None && e.merged is Option.None && e.deleted is Option.None && e.moved is Option.None && c == 0u64
+}
+
+pub fn sync_log_same_kind(a: view SyncLogEntry, b: view SyncLogEntry) -> bool {
+    if a.peer != b.peer || a.kind != b.kind { return false }
+    if a.kind is SyncLogKind.Apply { return true }
+    // Identical errors / holds / no-op syncs repeat on every retry: one row.
+    if a.kind is SyncLogKind.Error || a.kind is SyncLogKind.Hold {
+        let am = a.message.clone()
+        let bm = b.message.clone()
+        return sync_log_str_eq(am, bm)
+    }
+    if a.kind is SyncLogKind.Sync { return sync_log_is_noop(a) && sync_log_is_noop(b) }
+    return false
+}
+
+priv fn sync_log_str_eq(a: view Option<str>, b: view Option<str>) -> bool {
+    match (a.clone(), b.clone()) {
+        (Option.Some(x), Option.Some(y)) => x == y,
+        (Option.None, Option.None) => true,
+        _ => false,
+    }
+}
+
+/// Append, oldest-first, capped. Returns the new list.
+pub fn sync_log_append_capped(log: [SyncLogEntry], move e: SyncLogEntry) -> Vec<SyncLogEntry> {
+    let next = Vec.new<SyncLogEntry>()
+    let i = 0u64
+    while i < log.len() {
+        next.push(log[i].clone())
+        i += 1u64
+    }
+    next.push(e)
+    if next.len() > SYNC_LOG_CAP {
+        let trimmed = Vec.new<SyncLogEntry>()
+        let start = next.len() - SYNC_LOG_CAP
+        let j = start
+        while j < next.len() {
+            trimmed.push(next[j].clone())
+            j += 1u64
+        }
+        return trimmed
+    }
+    return next
+}
+
+/// Append, but fold into the newest row when it's the same peer doing the
+/// same thing within `window_ms` (repeated applies, identical errors, no-op
+/// syncs): counts add up, `repeat` counts the sessions, `at` moves to the
+/// newest. Keeps a busy sync from flooding the history with one row each.
+pub fn sync_log_append_collapsed(log: [SyncLogEntry], move e: SyncLogEntry, window_ms: u64) -> Vec<SyncLogEntry> {
+    if log.len() == 0u64 { return sync_log_append_capped(log, e) }
+    let last = log[log.len() - 1u64].clone()
+    let folds = sync_log_same_kind(last, e)
+        && e.at >= last.at
+        && e.at - last.at <= window_ms
+    if !folds { return sync_log_append_capped(log, e) }
+    let merged = last.clone()
+    merged.at = e.at
+    let rep = match last.repeat {
+        Option.Some(v) => v,
+        Option.None => 1u64,
+    }
+    merged.repeat = Option.Some(rep + 1u64)
+    if e.kind is SyncLogKind.Apply {
+        let lf = match last.files {
+            Option.Some(v) => v,
+            Option.None => 0u64,
+        }
+        let ef = match e.files {
+            Option.Some(v) => v,
+            Option.None => 0u64,
+        }
+        merged.files = Option.Some(lf + ef)
+        merged.message = e.message.clone()
+    }
+    if e.ms is Option.Some(_) { merged.ms = e.ms.clone() }
+    merged.stage_ms = e.stage_ms.clone()
+    // The merged row REPLACES the newest one (the list stays capped: it was
+    // capped before, and a replacement never grows it).
+    let next = Vec.new<SyncLogEntry>()
+    let i = 0u64
+    while i + 1u64 < log.len() {
+        next.push(log[i].clone())
+        i += 1u64
+    }
+    next.push(merged)
+    return next
+}
+
+/// One-line summary for the log list, e.g. `↓12 ↑3 · 1 conflict` or the
+/// message.
+pub fn sync_log_summarize(e: view SyncLogEntry) -> str {
+    let times = match e.repeat {
+        Option.Some(r) => if r > 1u64 { std.text.concat(" (×", std.text.concat("${r}", ")")) } else { "" },
+        Option.None => "",
+    }
+    if e.kind is SyncLogKind.Apply {
+        match e.files {
+            Option.Some(f) => {
+                let plural = if f == 1u64 { "" } else { "s" }
+                let from = if e.peer.len() > 0u64 { std.text.concat(" from ", e.peer.clone()) } else { "" }
+                return std.text.concat("${f}", std.text.concat(" file change", std.text.concat(plural, std.text.concat(from, times))))
+            }
+            Option.None => (),
+        }
+    }
+    if e.message is Option.Some(_)
+        && (e.kind is SyncLogKind.Error || e.kind is SyncLogKind.Hold || e.kind is SyncLogKind.Heal || e.kind is SyncLogKind.Apply)
+    {
+        match e.message {
+            Option.Some(m) => return std.text.concat(m, times),
+            Option.None => (),
+        }
+    }
+    let parts = Vec.new<str>()
+    match e.pulled {
+        Option.Some(v) => if v > 0u64 { parts.push(std.text.concat("↓", "${v}")) },
+        Option.None => (),
+    }
+    match e.pushed {
+        Option.Some(v) => if v > 0u64 { parts.push(std.text.concat("↑", "${v}")) },
+        Option.None => (),
+    }
+    match e.merged {
+        Option.Some(v) => if v > 0u64 { parts.push(std.text.concat("${v}", " merged")) },
+        Option.None => (),
+    }
+    match e.moved {
+        Option.Some(v) => if v > 0u64 { parts.push(std.text.concat("${v}", " moved")) },
+        Option.None => (),
+    }
+    match e.deleted {
+        Option.Some(v) => if v > 0u64 { parts.push(std.text.concat("${v}", " deleted")) },
+        Option.None => (),
+    }
+    match e.conflicts {
+        Option.Some(c) => if c.len() > 0u64 {
+            parts.push(std.text.concat("${c.len()}", if c.len() == 1u64 { " conflict" } else { " conflicts" }))
+        },
+        Option.None => (),
+    }
+    if parts.len() == 0u64 {
+        if e.kind is SyncLogKind.Sync { return std.text.concat("nothing to do", times) }
+        return sync_log_kind_str(e.kind)
+    }
+    let head = ""
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 { head = std.text.concat(head, " · ") }
+        head = std.text.concat(head, parts[i].clone())
+        i += 1u64
+    }
+    match e.message {
+        Option.Some(m) => return std.text.concat(head, std.text.concat(" — ", std.text.concat(m, times))),
+        Option.None => return std.text.concat(head, times),
+    }
+}
+
+/// First line, capped — safe to persist and render.
+pub fn sync_short_error(msg: str, cap: u64) -> str {
+    let nl = std.text.find(msg, "\n") catch { std.NotFound => msg.len() }
+    let first = msg[0..nl].clone()
+    return sync_cap_str(first, cap)
+}
+// ---------------------------------------------------------------------------
+// wire messages (protocol.ts endpoint bodies)
+// ---------------------------------------------------------------------------
+
+/// The plain-JSON `/v1/hello` body.
+@derive(std.Json)
+pub struct WireHello {
+    pub app: str,
+    /// Pre-handshake protocol field; kept for older phones.
+    pub v: u64,
+    pub id: str,
+    pub name: str,
+    @std.Json(omit_empty: true) pub protocol: Option<u64>,
+    @std.Json(rename: "minPeer", omit_empty: true) pub min_peer: Option<u64>,
+    @std.Json(omit_empty: true) pub features: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+pub struct WirePairReq {
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct WirePairRes {
+    pub id: str,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct WireManifestRes {
+    pub manifest: std.Map<str, SyncEntry>,
+}
+
+@derive(std.Json)
+pub struct WireGetReq {
+    pub paths: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct WireGetRes {
+    /// path → base64 content (missing paths omitted)
+    pub files: std.Map<str, str>,
+}
+
+@derive(std.Json)
+pub struct WireMove {
+    pub from: str,
+    pub to: str,
+}
+
+@derive(std.Json)
+pub struct WireWrite {
+    pub path: str,
+    /// base64 content
+    pub data: str,
+    /// newer phones only
+    @std.Json(omit_empty: true) pub hash: Option<str>,
+    /// newer phones only
+    @std.Json(omit_empty: true) pub expect: Option<str>,
+}
+
+@derive(std.Json)
+pub struct WireApplyReq {
+    pub moves: Vec<WireMove>,
+    pub writes: Vec<WireWrite>,
+    pub deletes: Vec<str>,
+    /// path → hash the phone saw; the Mac skips a delete whose file changed
+    /// since. Newer phones only.
+    @std.Json(rename: "deleteExpect", omit_empty: true) pub delete_expect: Option<std.Map<str, str>>,
+}
+
+@derive(std.Json)
+pub struct WireApplyRes {
+    pub manifest: std.Map<str, SyncEntry>,
+    /// Paths left alone because they changed on the Mac since the phone planned.
+    @std.Json(omit_empty: true) pub deferred: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+pub struct WireChunkReq {
+    pub path: str,
+    pub offset: u64,
+    pub length: u64,
+}
+
+@derive(std.Json)
+pub struct WireChunkRes {
+    /// base64; empty when gone
+    pub data: str,
+    /// whole file size, -1 when gone
+    pub size: i64,
+}
+
+@derive(std.Json)
+pub struct WirePutReq {
+    pub path: str,
+    pub hash: str,
+    pub size: u64,
+    /// -1 = "how much do you have?"
+    pub offset: i64,
+    @std.Json(omit_empty: true) pub data: Option<str>,
+    @std.Json(omit_empty: true) pub expect: Option<str>,
+}
+
+@derive(std.Json)
+pub struct WirePutRes {
+    pub have: u64,
+    pub done: bool,
+    @std.Json(omit_empty: true) pub deferred: Option<bool>,
+}
+
+@derive(std.Json)
+pub struct WireProgressReq {
+    pub progress: SyncProgressWire,
+}
+
+@derive(std.Json)
+pub struct WireDoneReq {
+    /// PeerRun — absent from older phones.
+    @std.Json(omit_empty: true) pub summary: Option<SyncPeerRun>,
+}
+
+// ---------------------------------------------------------------------------
+// server state (server.ts createHandler's closures)
+// ---------------------------------------------------------------------------
+
+pub struct SyncPeerRecord {
+    pub id: str,
+    pub name: str,
+    /// base64 32-byte key
+    pub key: str,
+    pub paired_at: u64,
+    pub last_sync: Option<u64>,
+}
+
+pub struct SyncPendingPair {
+    pub key: [u8; 32],
+    pub exp: u64,
+}
+
+/// What the phone said about itself (the x-inkfish-protocol /
+/// x-inkfish-min-peer headers). Absent on older phones.
+pub struct SyncPeerMeta {
+    pub protocol: Option<u64>,
+    pub min_peer: Option<u64>,
+}
+
+pub struct SyncWireProgressHit {
+    pub peer: str,
+    pub p: SyncLiveProgress,
+}
+
+pub struct SyncWireFinishedHit {
+    pub peer: str,
+    pub r: SyncPeerRun,
+}
+
+/// Everything the handler remembers between requests: peers, the QR on
+/// screen, the nonce replay guard, and the host sinks (changed paths, log
+/// notes, live progress, finished sessions — the app drains them).
+pub struct SyncWireState {
+    pub device_id: str,
+    pub device_name: str,
+    pub peers: std.Map<str, SyncPeerRecord>,
+    /// The QR currently on screen (one at a time).
+    pub pending: Option<SyncPendingPair>,
+    /// nonce → ts (replay guard)
+    pub seen: std.Map<str, u64>,
+    /// Override the advertised protocol / minPeer (tests). None = this build's.
+    pub version: Option<SyncPeerVersion>,
+    /// Files changed by an apply / put (drained by the host: re-index, refresh).
+    pub changed: Vec<str>,
+    /// Apply problems (drained into the sync log). Never fatal.
+    pub notes: Vec<str>,
+    /// Live progress a phone posted (sanitized).
+    pub progress_got: Vec<SyncWireProgressHit>,
+    /// A phone finished a session and said how it went (sanitized).
+    pub finished_got: Vec<SyncWireFinishedHit>,
+    /// Resumable uploads (feature `chunks`), keyed by content pk.
+    pub partials: std.Map<str, Vec<u8>>,
+}
+
+pub fn sync_wire_state_new(move device_id: str, move device_name: str) -> SyncWireState {
+    SyncWireState {
+        device_id,
+        device_name,
+        peers: std.Map.new<str, SyncPeerRecord>(),
+        pending: Option.None,
+        seen: std.Map.new<str, u64>(),
+        version: Option.None,
+        changed: Vec.new<str>(),
+        notes: Vec.new<str>(),
+        progress_got: Vec.new<SyncWireProgressHit>(),
+        finished_got: Vec.new<SyncWireFinishedHit>(),
+        partials: std.Map.new<str, Vec<u8>>(),
+    }
+}
+
+/// Drain the changed-paths sink (host re-indexes / refreshes UI).
+pub fn sync_wire_drain_changed(st: view std.sync.Shared<std.sync.Mutex<SyncWireState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(st, { s => {
+        let v = s.changed.clone()
+        s.changed = Vec.new<str>()
+        v
+    } })
+}
+
+pub fn sync_wire_drain_notes(st: view std.sync.Shared<std.sync.Mutex<SyncWireState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(st, { s => {
+        let v = s.notes.clone()
+        s.notes = Vec.new<str>()
+        v
+    } })
+}
+
+pub fn sync_wire_drain_progress(st: view std.sync.Shared<std.sync.Mutex<SyncWireState>>) -> Vec<SyncWireProgressHit> {
+    std.sync.Shared.with_mutex(st, { s => {
+        let v = s.progress_got.clone()
+        s.progress_got = Vec.new<SyncWireProgressHit>()
+        v
+    } })
+}
+
+pub fn sync_wire_drain_finished(st: view std.sync.Shared<std.sync.Mutex<SyncWireState>>) -> Vec<SyncWireFinishedHit> {
+    std.sync.Shared.with_mutex(st, { s => {
+        let v = s.finished_got.clone()
+        s.finished_got = Vec.new<SyncWireFinishedHit>()
+        v
+    } })
+}
+
+/// The QR currently on screen (one at a time).
+pub fn sync_wire_set_pending(st: view std.sync.Shared<std.sync.Mutex<SyncWireState>>, key: [u8; 32], exp: u64) {
+    std.sync.Shared.with_mutex(st, { s => { s.pending = Option.Some(SyncPendingPair { key, exp }); () } })
+}
+
+pub fn sync_wire_add_peer(st: view std.sync.Shared<std.sync.Mutex<SyncWireState>>, move rec: SyncPeerRecord) {
+    std.sync.Shared.with_mutex(st, { s => {
+        let id = rec.id.clone()
+        std.Map.put(mut s.peers, id, rec)
+        ()
+    } })
+}
+
+// ---------------------------------------------------------------------------
+// server (server.ts createHandler): transport-agnostic
+// ---------------------------------------------------------------------------
+
+pub struct SyncWireReply {
+    pub status: u16,
+    pub body: str,
+    /// `application/json` (hello) vs `text/plain` (everything else).
+    pub json: bool,
+}
+
+priv fn sync_wire_fail(status: u16, move msg: str) -> SyncWireReply {
+    SyncWireReply { status, body: msg, json: false }
+}
+
+priv fn sync_wire_sealed(key: [u8; 32], path: str, peer: str, body_json: str, now: u64) -> SyncWireReply needs { std.sys.Random } fails { std.os.Errno } {
+    let sealed = sync_seal_json(key, now, body_json, sync_aad("res", path, peer))?
+    return SyncWireReply { status: 200u16, body: sealed, json: false }
+}
+
+/// Typed decode of a sealed envelope body.
+priv fn sync_wire_body<T: std.Json>(env_body: view std.json.Value) -> Option<T> {
+    let text = std.json.encode(env_body.clone())
+    let v = std.json.decode<T>(text) catch { std.json.Bad => return Option.None }
+    return Option.Some(v)
+}
+
+priv fn sync_peer_id_ok(p: str) -> bool {
+    let n = p.len()
+    if n < 8u64 || n > 64u64 { return false }
+    let i = 0u64
+    while i < n {
+        let c = std.text.byte(p, i)
+        let ok = (c >= 0x30u8 && c <= 0x39u8)
+            || (c >= 0x41u8 && c <= 0x5Au8)
+            || (c >= 0x61u8 && c <= 0x7Au8)
+            || c == 0x2Du8
+            || c == 0x5Fu8
+        if !ok { return false }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn sync_hash_hex_ok(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    let i = 0u64
+    while i < 64u64 {
+        let c = std.text.byte(s, i)
+        let ok = (c >= 0x30u8 && c <= 0x39u8) || (c >= 0x61u8 && c <= 0x66u8)
+        if !ok { return false }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn sync_key32(v: [u8]) -> Option<[u8; 32]> {
+    if v.len() != 32u64 { return Option.None }
+    let k = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        k[i] = v[i]
+        i += 1u64
+    }
+    return Option.Some(k)
+}
+
+/// The current sha256 of a path, or None when it is gone.
+priv fn sync_wire_current_hash(path: str) -> Option<str> needs { SyncFs } {
+    let data = try { SyncFs.read(path)? } catch { std.sys.IoError { .. } => return Option.None }
+    return Option.Some(sync_sha256_hex(data.view_of()))
+}
+
+/// Replay guard: fresh nonce within the skew window; prunes old nonces.
+priv fn sync_wire_fresh(st: view std.sync.Shared<std.sync.Mutex<SyncWireState>>, nonce: str, ts: u64, now: u64) -> bool {
+    std.sync.Shared.with_mutex(st, { s => {
+        let diff = if now >= ts { now - ts } else { ts - now }
+        if diff > SYNC_SKEW_MS {
+            false
+        } else {
+            let keys = std.Map.keys(s.seen)
+            let i = 0u64
+            while i < keys.len() {
+                let at = keys[i].clone()
+                let old = match std.Map.lookup_str(s.seen, at.clone()) {
+                    Option.Some(v) => v,
+                    Option.None => 0u64,
+                }
+                if now - old > 2u64 * SYNC_SKEW_MS {
+                    std.Map.remove(mut s.seen, at)
+                }
+                i += 1u64
+            }
+            if std.Map.contains_str(s.seen, nonce) {
+                false
+            } else {
+                std.Map.put(mut s.seen, nonce.clone(), now)
+                true
+            }
+        }
+    } })
+}
+
+priv fn sync_wire_touch(st: view std.sync.Shared<std.sync.Mutex<SyncWireState>>, peer: str, now: u64) {
+    std.sync.Shared.with_mutex(st, { s => {
+        let rec = std.Map.lookup_str(s.peers, peer.clone())
+        match rec {
+            Option.Some(r) => {
+                let r2 = r
+                r2.last_sync = Option.Some(now)
+                let id = r2.id.clone()
+                std.Map.put(mut s.peers, id, r2)
+                ()
+            }
+            Option.None => (),
+        }
+    } })
+}
+
+/// The Mac side of the protocol, transport-agnostic: feed it a method, path,
+/// peer header and body text; it returns status + body. `SyncWireApp` wraps
+/// it in `http.serve_on`; tests drive it in process.
+pub fn sync_wire_handle(
+    st: view std.sync.Shared<std.sync.Mutex<SyncWireState>>,
+    method: str,
+    path: str,
+    peer_id: Option<str>,
+    body: str,
+    meta: Option<SyncPeerMeta>,
+) -> SyncWireReply needs { SyncFs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    // Handshake: the only unsealed endpoint.
+    if method == "GET" && path == "/v1/hello" {
+        let (device_id, device_name, self_v) = std.sync.Shared.with_mutex(st, { s => (s.device_id.clone(), s.device_name.clone(), match s.version { Option.Some(v) => v, Option.None => SYNC_SELF_VERSION }) })
+        let features = Vec.new<str>()
+        features.push("progress")
+        features.push("summary")
+        features.push("chunks")
+        features.push("expect")
+        let hello = WireHello {
+            app: "inkfish",
+            v: self_v.protocol,
+            id: device_id,
+            name: device_name,
+            protocol: Option.Some(self_v.protocol),
+            min_peer: Option.Some(self_v.min_peer),
+            features: Option.Some(features),
+        }
+        return SyncWireReply { status: 200u16, body: std.json.encode(hello), json: true }
+    }
+    if method != "POST" { return sync_wire_fail(405u16, "method") }
+    let peer = match peer_id {
+        Option.Some(p) => p,
+        Option.None => return sync_wire_fail(400u16, "peer"),
+    }
+    if !sync_peer_id_ok(peer) { return sync_wire_fail(400u16, "peer") }
+    if body.len() > 64u64 * 1024u64 * 1024u64 { return sync_wire_fail(413u16, "too large") }
+
+    // Handshake: refuse (loudly) a phone we can't talk to, or one that needs
+    // a newer Mac.
+    let (device_id, device_name, self_v) = std.sync.Shared.with_mutex(st, { s => (s.device_id.clone(), s.device_name.clone(), match s.version { Option.Some(v) => v, Option.None => SYNC_SELF_VERSION }) })
+    let theirs = match meta {
+        Option.Some(m) => sync_peer_version_of(m.protocol, m.min_peer, Option.None),
+        Option.None => sync_peer_version_of(Option.None, Option.None, Option.None),
+    }
+    let app = sync_outdated_app(SyncAppSide.Mac, sync_compat_of(self_v, theirs))
+    match app {
+        Option.Some(a) => return sync_wire_fail(SYNC_INCOMPATIBLE_STATUS, sync_incompatible_body(a, self_v, theirs)),
+        Option.None => (),
+    }
+
+    // Pairing: sealed with the key from the QR on screen.
+    if path == "/v1/pair" {
+        let pend = std.sync.Shared.with_mutex(st, { s => s.pending.clone() })
+        let p = match pend {
+            Option.None => return sync_wire_fail(403u16, "no pairing in progress"),
+            Option.Some(v) => v,
+        }
+        if p.exp < now { return sync_wire_fail(403u16, "no pairing in progress") }
+        let opened = sync_open_json(p.key, body, sync_aad("req", path, peer))
+        let o = match opened {
+            Option.None => return sync_wire_fail(401u16, "bad pairing key"),
+            Option.Some(v) => v,
+        }
+        if !sync_wire_fresh(st, o.nonce_b64, o.ts, now) { return sync_wire_fail(401u16, "stale") }
+        let req = match sync_wire_body<WirePairReq>(o.body) {
+            Option.Some(v) => v,
+            Option.None => return sync_wire_fail(401u16, "bad pairing key"),
+        }
+        let name = if req.name.len() == 0u64 { "Phone" } else { sync_cap_str(req.name, 60u64) }
+        let key_b64 = sync_b64_standard(p.key)
+        std.sync.Shared.with_mutex(st, { s => {
+            let rec = SyncPeerRecord { id: peer.clone(), name, key: key_b64, paired_at: now, last_sync: Option.None }
+            let rid = rec.id.clone()
+            std.Map.put(mut s.peers, rid, rec)
+            s.pending = Option.None
+            ()
+        } })
+        let res = WirePairRes { id: device_id, name: device_name }
+        return sync_wire_sealed(p.key, path, peer, std.json.encode(res), now)?
+    }
+
+    let peer_rec = std.sync.Shared.with_mutex(st, { s => std.Map.lookup_str(s.peers, peer.clone()) })
+    let rec = match peer_rec {
+        Option.None => return sync_wire_fail(401u16, "unknown peer"),
+        Option.Some(v) => v,
+    }
+    let key = match sync_b64_decode(rec.key) {
+        Option.None => return sync_wire_fail(401u16, "bad seal"),
+        Option.Some(kv) => match sync_key32(kv.view_of()) {
+            Option.None => return sync_wire_fail(401u16, "bad seal"),
+            Option.Some(k) => k,
+        },
+    }
+    let opened = sync_open_json(key, body, sync_aad("req", path, peer))
+    let o = match opened {
+        Option.None => return sync_wire_fail(401u16, "bad seal"),
+        Option.Some(v) => v,
+    }
+    if !sync_wire_fresh(st, o.nonce_b64, o.ts, now) { return sync_wire_fail(401u16, "stale") }
+
+    if path == "/v1/manifest" {
+        let m = SyncFs.list(false)?
+        let res = WireManifestRes { manifest: m }
+        return sync_wire_sealed(key, path, peer, std.json.encode(res), now)?
+    }
+    if path == "/v1/get" {
+        let req = match sync_wire_body<WireGetReq>(o.body) {
+            Option.Some(v) => v,
+            Option.None => return sync_wire_fail(401u16, "bad seal"),
+        }
+        let files = std.Map.new<str, str>()
+        let i = 0u64
+        while i < req.paths.len() {
+            let p = req.paths[i].clone()
+            if safe_rel(p) && !sync_ignored(p) {
+                let data: Option<Vec<u8>> = try { Option.Some(SyncFs.read(p.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+                // missing now — client re-plans next run
+                match data {
+                    Option.Some(d) => std.Map.put(mut files, p, sync_b64_standard(d.view_of())),
+                    Option.None => (),
+                }
+            }
+            i += 1u64
+        }
+        let res = WireGetRes { files }
+        return sync_wire_sealed(key, path, peer, std.json.encode(res), now)?
+    }
+    if path == "/v1/chunk" {
+        let req = match sync_wire_body<WireChunkReq>(o.body) {
+            Option.Some(v) => v,
+            Option.None => return sync_wire_fail(400u16, "bad path"),
+        }
+        if !safe_rel(req.path) || sync_ignored(req.path) { return sync_wire_fail(400u16, "bad path") }
+        let off = req.offset
+        let len = std.num.min<u64>(req.length, SYNC_MAX_CHUNK)
+        let all: Option<Vec<u8>> = try { Option.Some(SyncFs.read(req.path.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        let res = match all {
+            Option.None => WireChunkRes { data: "", size: -1i64 },
+            Option.Some(data) => {
+                let size = data.len().to_i64()
+                if off >= data.len() {
+                    WireChunkRes { data: "", size }
+                } else {
+                    let end = std.num.min<u64>(off + len, data.len())
+                    let part = std.Vec.view_range(data, off, end)
+                    WireChunkRes { data: sync_b64_standard(part), size }
+                }
+            }
+        }
+        return sync_wire_sealed(key, path, peer, std.json.encode(res), now)?
+    }
+    if path == "/v1/put" {
+        return sync_wire_put(st, key, path, peer, o.body, now)?
+    }
+    if path == "/v1/apply" {
+        return sync_wire_apply(st, key, path, peer, o.body, now)?
+    }
+    if path == "/v1/progress" {
+        let prog_v = sync_json_get(o.body, "progress")
+        let lp: Option<SyncLiveProgress> = match prog_v {
+            Option.Some(v) => sync_clean_progress(v, now),
+            Option.None => Option.None,
+        }
+        match lp {
+            Option.Some(p) => std.sync.Shared.with_mutex(st, { s => { s.progress_got.push(SyncWireProgressHit { peer: peer.clone(), p }); () } }),
+            Option.None => (),
+        }
+        return sync_wire_sealed(key, path, peer, "{}", now)?
+    }
+    if path == "/v1/done" {
+        sync_wire_touch(st, peer.clone(), now)
+        let sum_v = sync_json_get(o.body, "summary")
+        let run: Option<SyncPeerRun> = match sum_v {
+            Option.Some(v) => sync_clean_run(v, now),
+            Option.None => Option.None,
+        }
+        match run {
+            Option.Some(r) => std.sync.Shared.with_mutex(st, { s => { s.finished_got.push(SyncWireFinishedHit { peer: peer.clone(), r }); () } }),
+            Option.None => (),
+        }
+        return sync_wire_sealed(key, path, peer, "{}", now)?
+    }
+    return sync_wire_fail(404u16, "not found")
+}
+
+/// Resumable upload (feature `chunks`): probe / append / commit, with the
+/// expect deferral and the damaged-upload check.
+priv fn sync_wire_put(
+    st: view std.sync.Shared<std.sync.Mutex<SyncWireState>>,
+    key: [u8; 32],
+    path: str,
+    peer: str,
+    env_body: view std.json.Value,
+    now: u64,
+) -> SyncWireReply needs { SyncFs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let req = match sync_wire_body<WirePutReq>(env_body) {
+        Option.Some(v) => v,
+        Option.None => return sync_wire_fail(400u16, "bad path"),
+    }
+    if !safe_rel(req.path) || sync_ignored(req.path) { return sync_wire_fail(400u16, "bad path") }
+    if !sync_hash_hex_ok(req.hash) || req.size > 512u64 * 1024u64 * 1024u64 { return sync_wire_fail(400u16, "bad put") }
+    // pk = sha256(peerId\0path\0hash)[0..40]
+    let pk_src = std.bytes.of_str(peer)
+    pk_src.push(0u8)
+    std.Vec.append_move(mut pk_src, std.bytes.of_str(req.path.clone()))
+    pk_src.push(0u8)
+    std.Vec.append_move(mut pk_src, std.bytes.of_str(req.hash.clone()))
+    let pk = sync_sha256_hex(pk_src.view_of())[0..40].clone()
+    let have = std.sync.Shared.with_mutex(st, { s =>
+        match std.Map.lookup_str(s.partials, pk.clone()) {
+            Option.Some(v) => v.len(),
+            Option.None => 0u64,
+        }
+    })
+    let probe = req.offset == -1i64 || req.offset != have.to_i64() || req.data is Option.None
+    if probe {
+        // Already there (a finished put whose reply got lost)? Say so.
+        if have == 0u64 {
+            let cur = sync_wire_current_hash(req.path.clone())
+            match cur {
+                Option.Some(h) =>
+                    if h == req.hash {
+                        let res = WirePutRes { have: req.size, done: true, deferred: Option.None }
+                        return sync_wire_sealed(key, path, peer, std.json.encode(res), now)?
+                    },
+                Option.None => (),
+            }
+        }
+        let res = WirePutRes { have, done: false, deferred: Option.None }
+        return sync_wire_sealed(key, path, peer, std.json.encode(res), now)?
+    }
+    let data_b64 = match req.data {
+        Option.Some(d) => d,
+        Option.None => return sync_wire_fail(400u16, "bad chunk"),
+    }
+    let chunk = match sync_b64_decode(data_b64) {
+        Option.Some(v) => v,
+        Option.None => return sync_wire_fail(400u16, "bad chunk"),
+    }
+    if chunk.len() > SYNC_MAX_CHUNK || have + chunk.len() > req.size { return sync_wire_fail(400u16, "bad chunk") }
+    std.sync.Shared.with_mutex(st, { s => {
+        let existing = match std.Map.lookup_str(s.partials, pk.clone()) {
+            Option.Some(v) => v,
+            Option.None => Vec.new<u8>(),
+        }
+        let acc = existing
+        std.Vec.append_move(mut acc, chunk.clone())
+        std.Map.put(mut s.partials, pk.clone(), acc)
+        ()
+    } })
+    let have2 = have + chunk.len()
+    if have2 < req.size {
+        let res = WirePutRes { have: have2, done: false, deferred: Option.None }
+        return sync_wire_sealed(key, path, peer, std.json.encode(res), now)?
+    }
+    let all = std.sync.Shared.with_mutex(st, { s => {
+        let taken = std.Map.remove(mut s.partials, pk.clone())
+        match taken {
+            Option.Some(v) => v,
+            Option.None => Vec.new<u8>(),
+        }
+    } })
+    if sync_sha256_hex(all.view_of()) != req.hash { return sync_wire_fail(422u16, "upload damaged — starting over") }
+    match req.expect {
+        Option.Some(exp) => {
+            let cur = sync_wire_current_hash(req.path.clone())
+            let ok = match cur {
+                Option.Some(h) => h == exp,
+                Option.None => false,
+            }
+            if !ok {
+                let res = WirePutRes { have: have2, done: true, deferred: Option.Some(true) }
+                return sync_wire_sealed(key, path, peer, std.json.encode(res), now)?
+            }
+        }
+        Option.None => (),
+    }
+    SyncFs.write(req.path.clone(), all.clone(), req.hash.clone())?
+    sync_wire_touch(st, peer.clone(), now)
+    std.sync.Shared.with_mutex(st, { s => { s.changed.push(req.path.clone()); () } })
+    let res = WirePutRes { have: have2, done: true, deferred: Option.None }
+    return sync_wire_sealed(key, path, peer, std.json.encode(res), now)?
+}
+
+/// The apply: moves, then writes, then deletes — per-op errors must not
+/// abort the rest (apply what's possible and report so the client logs them
+/// and retries next run).
+priv fn sync_wire_apply(
+    st: view std.sync.Shared<std.sync.Mutex<SyncWireState>>,
+    key: [u8; 32],
+    path: str,
+    peer: str,
+    env_body: view std.json.Value,
+    now: u64,
+) -> SyncWireReply needs { SyncFs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let req = match sync_wire_body<WireApplyReq>(env_body) {
+        Option.Some(v) => v,
+        Option.None => return sync_wire_fail(400u16, "bad path"),
+    }
+    let bad = false
+    let mi = 0u64
+    while mi < req.moves.len() && !bad {
+        let m = req.moves[mi]
+        if !safe_rel(m.from) || !safe_rel(m.to) || sync_ignored(m.from) || sync_ignored(m.to) { bad = true }
+        mi += 1u64
+    }
+    let wi = 0u64
+    while wi < req.writes.len() && !bad {
+        let w = req.writes[wi]
+        if !safe_rel(w.path) || sync_ignored(w.path) { bad = true }
+        wi += 1u64
+    }
+    let di = 0u64
+    while di < req.deletes.len() && !bad {
+        let d = req.deletes[di]
+        if !safe_rel(d) || sync_ignored(d) { bad = true }
+        di += 1u64
+    }
+    if bad { return sync_wire_fail(400u16, "bad path") }
+
+    let changed = Vec.new<str>()
+    let errors = Vec.new<str>()
+    let deferred = Vec.new<str>()
+    // moves
+    let mi2 = 0u64
+    while mi2 < req.moves.len() {
+        let m = req.moves[mi2].clone()
+        let res: Option<bool> = try { Option.Some(SyncFs.r#move(m.from.clone(), m.to.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        match res {
+            Option.Some(_) => {
+                changed.push(m.from.clone())
+                changed.push(m.to.clone())
+            }
+            Option.None => errors.push(sync_cap_str(std.text.concat(m.from.clone(), std.text.concat(" → ", m.to.clone())), 300u64)),
+        }
+        mi2 += 1u64
+    }
+    // writes
+    let wi2 = 0u64
+    while wi2 < req.writes.len() {
+        let w = req.writes[wi2].clone()
+        let chunk = sync_b64_decode(w.data.clone())
+        let data_ok = chunk is Option.Some(_)
+        let bytes = match chunk {
+            Option.Some(v) => v,
+            Option.None => Vec.new<u8>(),
+        }
+        let computed = sync_sha256_hex(bytes.view_of())
+        let h = match w.hash.clone() {
+            Option.Some(hv) => hv,
+            Option.None => computed.clone(),
+        }
+        if !data_ok || (w.hash is Option.Some(_) && computed != h) {
+            errors.push(sync_cap_str(std.text.concat(w.path.clone(), ": content hash mismatch"), 300u64))
+            wi2 += 1u64
+            continue
+        }
+        match w.expect {
+            Option.Some(exp) => {
+                let cur = sync_wire_current_hash(w.path.clone())
+                let ok = match cur {
+                    Option.Some(c) => c == exp || c == h || c == computed,
+                    Option.None => false,
+                }
+                if !ok {
+                    deferred.push(w.path.clone())
+                    wi2 += 1u64
+                    continue
+                }
+            }
+            Option.None => (),
+        }
+        let res: Option<()> = try { Option.Some(SyncFs.write(w.path.clone(), bytes.clone(), h.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        match res {
+            Option.Some(_) => changed.push(w.path.clone()),
+            Option.None => errors.push(sync_cap_str(std.text.concat(w.path.clone(), ": write failed"), 300u64)),
+        }
+        wi2 += 1u64
+    }
+    // deletes
+    let di2 = 0u64
+    while di2 < req.deletes.len() {
+        let d = req.deletes[di2].clone()
+        let want: Option<str> = match req.delete_expect {
+            Option.Some(m) => std.Map.lookup_str(m, d.clone()),
+            Option.None => Option.None,
+        }
+        match want {
+            Option.Some(wv) => {
+                let cur = sync_wire_current_hash(d.clone())
+                match cur {
+                    Option.None => {
+                        // already gone
+                    }
+                    Option.Some(c) => {
+                        if c != wv {
+                            deferred.push(d.clone())
+                            di2 += 1u64
+                            continue
+                        }
+                    },
+                }
+            }
+            Option.None => (),
+        }
+        let res: Option<bool> = try { Option.Some(SyncFs.remove(d.clone())?) } catch { std.sys.IoError { .. } => Option.None }
+        match res {
+            Option.Some(_) => changed.push(d.clone()),
+            Option.None => errors.push(sync_cap_str(std.text.concat(d.clone(), ": remove failed"), 300u64)),
+        }
+        di2 += 1u64
+    }
+    sync_wire_touch(st, peer.clone(), now)
+    if changed.len() > 0u64 {
+        std.sync.Shared.with_mutex(st, { s => { std.Vec.append_move(mut s.changed, changed.clone()); () } })
+    }
+    if errors.len() > 0u64 {
+        let first = errors[0].clone()
+        let note = std.text.concat(std.text.concat("apply from ", peer.clone()), std.text.concat(": ", std.text.concat("${errors.len()}", std.text.concat(" failed — ", first.clone()))))
+        std.sync.Shared.with_mutex(st, { s => { s.notes.push(note); () } })
+        return sync_wire_fail(500u16, std.text.concat("apply: ", std.text.concat("${errors.len()}", std.text.concat(" op(s) failed — ", first))))
+    }
+    let manifest = SyncFs.list(false)?
+    let res = WireApplyRes {
+        manifest,
+        deferred: if deferred.len() > 0u64 { Option.Some(deferred) } else { Option.None },
+    }
+    return sync_wire_sealed(key, path, peer, std.json.encode(res), now)?
+}
+
+// ---------------------------------------------------------------------------
+// the http.App layer (the server thread's serve_on stack)
+// ---------------------------------------------------------------------------
+
+/// Serves `sync_wire_handle` over `http.serve_on`: no routes — every request
+/// goes through the transport-agnostic handler, which does the path dispatch.
+pub layer SyncWireApp(state: view std.sync.Shared<std.sync.Mutex<SyncWireState>>): http.App needs { SyncFs, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) -> () fails { http.RouteConflict } { () }
+    fn handle(mut req: http.Request) -> http.Response {
+        let method = http.method_name(http.Request.method(req))
+        let path = std.text.from_utf8_lossy(http.Request.path(req))
+        let peer_id = http.Request.header(req, SYNC_PEER_HEADER)
+        let body = std.text.from_utf8_lossy(http.Request.body_bytes(req))
+        let proto = sync_int_header(http.Request.header(req, SYNC_PROTOCOL_HEADER))
+        let minp = sync_int_header(http.Request.header(req, SYNC_MIN_PEER_HEADER))
+        let meta: Option<SyncPeerMeta> = if proto is Option.Some(_) || minp is Option.Some(_) {
+            Option.Some(SyncPeerMeta { protocol: proto, min_peer: minp })
+        } else {
+            Option.None
+        }
+        let reply = try { sync_wire_handle(state, method, path, peer_id, body, meta)? } catch {
+            std.sys.IoError { .. } => sync_wire_fail(500u16, "io error"),
+            std.os.Errno => sync_wire_fail(500u16, "random error"),
+        }
+        let content_type = if reply.json { "application/json" } else { "text/plain" }
+        return http.Response { status: reply.status, content_type, headers: "", body: http.Body.Text(reply.body) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// client: the fetch seam (the oracle's injected `fetch`), hello, discovery
+// ---------------------------------------------------------------------------
+
+pub struct SyncFetchRequest {
+    pub method: str,
+    pub url: str,
+    pub peer_id: Option<str>,
+    /// Add the protocol/minPeer headers (every POST does).
+    pub versioned: bool,
+    pub body: str,
+    pub timeout_ms: u64,
+}
+
+pub struct SyncRawReply {
+    pub status: u16,
+    pub text: str,
+}
+
+pub service SyncWireFetch {
+    /// One HTTP exchange. Transport failures fail with `IoError`; the reply
+    /// carries the status (the client decides retryability).
+    fn send(req: SyncFetchRequest) -> SyncRawReply fails { std.sys.IoError }
+}
+
+/// The real client over `http.Call` (needs `http.Client` behind it).
+pub layer SyncWireFetch.Http: SyncWireFetch needs { http.Call } {
+    fn send(req: SyncFetchRequest) -> SyncRawReply fails { std.sys.IoError } {
+        let method = if req.method == "POST" { http.Method.Post } else { http.Method.Get }
+        let timeout = http.ClientTimeout { connect_ms: req.timeout_ms, headers_ms: req.timeout_ms, idle_ms: req.timeout_ms, total_ms: req.timeout_ms }
+        let cr0 = http.ClientRequest.new(method, req.url)
+        let cr1 = match req.peer_id {
+            Option.Some(p) => try { http.ClientRequest.with_header(cr0, SYNC_PEER_HEADER, p)? } catch { e => fail sync_io_err(e, "peer header") },
+            Option.None => cr0,
+        }
+        let cr2 = if req.versioned {
+            let a = try { http.ClientRequest.with_header(cr1, SYNC_PROTOCOL_HEADER, "${SYNC_PROTOCOL}")? } catch { e => fail sync_io_err(e, "protocol header") }
+            try { http.ClientRequest.with_header(a, SYNC_MIN_PEER_HEADER, "${SYNC_MIN_PEER}")? } catch { e => fail sync_io_err(e, "min-peer header") }
+        } else {
+            cr1
+        }
+        let cr3 = http.ClientRequest.with_text_body(cr2, req.body)
+        let cr4 = http.ClientRequest.with_timeout(cr3, timeout)
+        let resp = try { http.Call.execute(cr4)? } catch { e => fail sync_io_of_client(e) }
+        let text = try { http.ClientResponse.text(resp)? } catch { e => fail sync_io_of_client(e) }
+        return SyncRawReply { status: resp.status, text }
+    }
+}
+
+priv fn sync_io_of_client(e: http.ClientError) -> std.sys.IoError {
+    std.sys.IoError { kind: std.sys.IoKind.Other { code: 0 }, path: std.text.show(e) }
+}
+
+priv fn sync_io_err(kind: http.InvalidHeader, move msg: str) -> std.sys.IoError {
+    std.sys.IoError { kind: std.sys.IoKind.Other { code: 0 }, path: std.text.concat(msg, std.text.show(kind)) }
+}
+
+/// Parse the plain JSON `/v1/hello` body (the oracle's parseHello).
+pub fn sync_parse_hello(text: str) -> Option<WireHello> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad => return Option.None }
+    let app_v = std.json.Value.get(v, "app") catch { std.NotFound => return Option.None }
+    let app_str = match app_v.as_str() {
+        Option.Some(s) => s,
+        Option.None => return Option.None,
+    }
+    if app_str != "inkfish" { return Option.None }
+    let id_v = std.json.Value.get(v, "id") catch { std.NotFound => return Option.None }
+    match id_v.as_str() {
+        Option.None => return Option.None,
+        Option.Some(_) => (),
+    }
+    let h = std.json.decode<WireHello>(text) catch { std.json.Bad => return Option.None }
+    return Option.Some(h)
+}
+
+/// Does this Mac take live progress (Hello.features)?
+pub fn sync_supports_progress(h: Option<view WireHello>) -> bool {
+    match h {
+        Option.None => false,
+        Option.Some(hh) => match hh.features {
+            Option.Some(fs) => {
+                let i = 0u64
+                while i < fs.len() {
+                    if fs[i] == "progress" { return true }
+                    i += 1u64
+                }
+                false
+            }
+            Option.None => false,
+        },
+    }
+}
+
+/// Throws (here: returns the app to update) when this phone and the Mac that
+/// sent `h` can't sync. Older Macs (no fields) count as protocol 1.
+pub fn sync_assert_compatible(h: view WireHello, self_v: SyncPeerVersion) -> Option<SyncAppSide> {
+    let theirs = sync_peer_version_of(h.protocol, h.min_peer, Option.Some(h.v))
+    return sync_outdated_app(SyncAppSide.Phone, sync_compat_of(self_v, theirs))
+}
+
+pub fn sync_hello(host: str, port: u64, timeout_ms: u64) -> Option<WireHello> needs { SyncWireFetch } {
+    let base = std.text.concat(std.text.concat("http://", host), std.text.concat(":", "${port}"))
+    let url = std.text.concat(base, "/v1/hello")
+    let req = SyncFetchRequest { method: "GET", url, peer_id: Option.None, versioned: false, body: "", timeout_ms }
+    let reply = try { SyncWireFetch.send(req)? } catch { std.sys.IoError { .. } => return Option.None }
+    if reply.status != 200u16 { return Option.None }
+    return sync_parse_hello(reply.text)
+}
+
+// --- discovery (client.ts findMacHello; sequential instead of parallel) ------
+
+@derive(std.Copy, std.Eq)
+pub enum SyncDiscoveryPhase {
+    QrAddresses
+    SubnetScan
+}
+
+@derive(std.Copy, std.Eq)
+pub enum SyncProbeOutcome {
+    Found
+    OtherDevice
+    HttpError
+    InvalidResponse
+    NetworkError
+    Aborted
+}
+
+pub fn sync_probe_outcome_str(o: SyncProbeOutcome) -> str {
+    match o {
+        SyncProbeOutcome.Found => "found",
+        SyncProbeOutcome.OtherDevice => "other-device",
+        SyncProbeOutcome.HttpError => "http-error",
+        SyncProbeOutcome.InvalidResponse => "invalid-response",
+        SyncProbeOutcome.NetworkError => "network-error",
+        SyncProbeOutcome.Aborted => "aborted",
+    }
+}
+
+pub struct SyncDiscoveryProbe {
+    pub phase: SyncDiscoveryPhase,
+    pub host: str,
+    pub outcome: SyncProbeOutcome,
+    pub status: Option<u16>,
+    pub ms: u64,
+    pub error: Option<str>,
+}
+
+pub enum SyncDiscoveryUpdate {
+    Phase { phase: SyncDiscoveryPhase, total: u64, subnets: Vec<str> }
+    Probe { probe: SyncDiscoveryProbe }
+    SweepProgress { checked: u64, total: u64 }
+}
+
+/// A conventional private-LAN /24 prefix, or None (VPN-overlay addresses are
+/// probed directly; a guessed sweep there is unreliable). Exactly the oracle's
+/// `lanSubnetPrefix`: four 1–3 digit octets ≤ 255, private a/b, prefix a.b.c.
+priv fn lan_subnet_prefix(host: str) -> Option<str> {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return Option.None }
+    let i = 0u64
+    while i < 4u64 {
+        let p = parts[i]
+        if p.len() == 0u64 || p.len() > 3u64 || !sync_all_digits(p) { return Option.None }
+        let v = std.text.parse_u64(p) catch { std.Malformed => return Option.None, std.Overflow => return Option.None }
+        if v > 255u64 { return Option.None }
+        i += 1u64
+    }
+    let ai = std.text.parse_u64(parts[0]) catch { std.Malformed => return Option.None, std.Overflow => return Option.None }
+    let bi = std.text.parse_u64(parts[1]) catch { std.Malformed => return Option.None, std.Overflow => return Option.None }
+    let private = ai == 10u64 || (ai == 172u64 && bi >= 16u64 && bi <= 31u64) || (ai == 192u64 && bi == 168u64)
+    if !private { return Option.None }
+    return Option.Some(std.text.concat(parts[0], std.text.concat(".", std.text.concat(parts[1], std.text.concat(".", parts[2].clone())))))
+}
+
+priv fn sync_all_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let i = 0u64
+    while i < s.len() {
+        let c = std.text.byte(s, i)
+        if c < 0x30u8 || c > 0x39u8 { return false }
+        i += 1u64
+    }
+    return true
+}
+
+/// One probe: hello or an outcome. Never fails — a dead host is an outcome.
+priv fn sync_probe_hello(host: str, port: u64, timeout_ms: u64, phase: SyncDiscoveryPhase, id: str) -> (Option<WireHello>, SyncDiscoveryProbe) needs { SyncWireFetch, std.sys.Clock } {
+    let start = std.sys.Clock.now() / 1_000_000u64
+    let base = std.text.concat(std.text.concat("http://", host), std.text.concat(":", "${port}"))
+    let url = std.text.concat(base, "/v1/hello")
+    let req = SyncFetchRequest { method: "GET", url, peer_id: Option.None, versioned: false, body: "", timeout_ms }
+    let reply = try { SyncWireFetch.send(req)? } catch { std.sys.IoError { .. } => {
+        let ms = std.sys.Clock.now() / 1_000_000u64 - start
+        return (Option.None, SyncDiscoveryProbe { phase, host: host.clone(), outcome: SyncProbeOutcome.NetworkError, status: Option.None, ms, error: Option.Some("network") })
+    } }
+    let ms = std.sys.Clock.now() / 1_000_000u64 - start
+    if reply.status != 200u16 {
+        return (Option.None, SyncDiscoveryProbe { phase, host: host.clone(), outcome: SyncProbeOutcome.HttpError, status: Option.Some(reply.status), ms, error: Option.None })
+    }
+    let h = sync_parse_hello(reply.text)
+    match h {
+        Option.None => (Option.None, SyncDiscoveryProbe { phase, host: host.clone(), outcome: SyncProbeOutcome.InvalidResponse, status: Option.None, ms, error: Option.None }),
+        Option.Some(hh) =>
+            if hh.id == id {
+                (Option.Some(hh), SyncDiscoveryProbe { phase, host: host.clone(), outcome: SyncProbeOutcome.Found, status: Option.None, ms, error: Option.None })
+            } else {
+                (Option.Some(hh), SyncDiscoveryProbe { phase, host: host.clone(), outcome: SyncProbeOutcome.OtherDevice, status: Option.None, ms, error: Option.None })
+            },
+    }
+}
+
+/// Find the paired Mac on this network: last good host, then the QR's
+/// addresses, then a sweep of those /24 subnets (DHCP may have moved it).
+/// Sequential: results and probe outcomes match the oracle's parallel sweep;
+/// wall time and in-flight cancellation do not (recorded gap).
+pub fn sync_find_mac_hello(
+    id: str,
+    hosts: [str],
+    last_host: Option<str>,
+    port: u64,
+    on_update: (SyncDiscoveryUpdate) -> (),
+) -> Option<(str, WireHello)> needs { SyncWireFetch, std.sys.Clock } {
+    // first = dedupe([lastHost] + hosts)
+    let first = Vec.new<str>()
+    match last_host {
+        Option.Some(h) => {
+            if !sync_vec_has_str(first, h) { first.push(h.clone()) }
+        }
+        Option.None => (),
+    }
+    let hi = 0u64
+    while hi < hosts.len() {
+        let h = hosts[hi]
+        if !sync_vec_has_str(first, h) { first.push(h.clone()) }
+        hi += 1u64
+    }
+    on_update(SyncDiscoveryUpdate.Phase { phase: SyncDiscoveryPhase.QrAddresses, total: first.len(), subnets: Vec.new<str>() })
+    let fi = 0u64
+    while fi < first.len() {
+        let h = first[fi].clone()
+        let (hh, probe) = sync_probe_hello(h, port, 1500u64, SyncDiscoveryPhase.QrAddresses, id)
+        // Only THIS Mac counts as found: another device's hello is an outcome,
+        // not an answer (the oracle's `result?.id === peer.id`).
+        let is_found = probe.outcome is SyncProbeOutcome.Found
+        on_update(SyncDiscoveryUpdate.Probe { probe })
+        if is_found {
+            match hh {
+                Option.Some(hello) => return Option.Some((h, hello)),
+                Option.None => (),
+            }
+        }
+        fi += 1u64
+    }
+    // Subnet sweep over conventional private LAN prefixes.
+    let prefixes = Vec.new<str>()
+    let pi = 0u64
+    while pi < first.len() {
+        match lan_subnet_prefix(first[pi].clone()) {
+            Option.Some(p) => if !sync_vec_has_str(prefixes, p) { prefixes.push(p) },
+            Option.None => (),
+        }
+        pi += 1u64
+    }
+    let candidates = Vec.new<str>()
+    let pj = 0u64
+    while pj < prefixes.len() {
+        let n = 1u64
+        while n <= 254u64 {
+            let c = std.text.concat(prefixes[pj].clone(), std.text.concat(".", "${n}"))
+            if !sync_vec_has_str(first, c.clone()) && !sync_vec_has_str(candidates, c) {
+                candidates.push(c)
+            }
+            n += 1u64
+        }
+        pj += 1u64
+    }
+    if candidates.len() > 0u64 {
+        on_update(SyncDiscoveryUpdate.Phase { phase: SyncDiscoveryPhase.SubnetScan, total: candidates.len(), subnets: prefixes.clone() })
+    }
+    let checked = 0u64
+    let ci = 0u64
+    while ci < candidates.len() {
+        let h = candidates[ci].clone()
+        let (hh, probe) = sync_probe_hello(h, port, 900u64, SyncDiscoveryPhase.SubnetScan, id)
+        checked += 1u64
+        let is_found = probe.outcome is SyncProbeOutcome.Found
+        on_update(SyncDiscoveryUpdate.Probe { probe })
+        if checked % 32u64 == 0u64 || is_found || checked == candidates.len() {
+            on_update(SyncDiscoveryUpdate.SweepProgress { checked, total: candidates.len() })
+        }
+        if is_found {
+            match hh {
+                Option.Some(hello) => return Option.Some((h, hello)),
+                Option.None => (),
+            }
+        }
+        ci += 1u64
+    }
+    return Option.None
+}
+
+priv fn sync_vec_has_str(v: view Vec<str>, h: str) -> bool {
+    let i = 0u64
+    while i < v.len() {
+        if v[i] == h { return true }
+        i += 1u64
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// client: sealed calls, retry, the Remote over the wire
+// ---------------------------------------------------------------------------
+
+/// An HTTP-level failure from the Mac (status kept, so retries can tell
+/// transient from final) plus the transport/decoding failures.
+pub enum SyncClientError {
+    HttpStatus { status: u16, message: str }
+    Incompatible { app: SyncAppSide }
+    Transport { detail: str }
+    Decoding { detail: str }
+}
+
+/// Worth another try: network trouble, timeouts, damaged replies, a busy /
+/// restarting Mac. Never auth, handshake or bad requests.
+pub fn sync_client_retryable(e: view SyncClientError) -> bool {
+    match e {
+        SyncClientError.Incompatible { .. } => false,
+        SyncClientError.HttpStatus { status, .. } => status >= 500u16 || status == 408u16 || status == 429u16 || status == 422u16,
+        SyncClientError.Transport { .. } => true,
+        SyncClientError.Decoding { .. } => true,
+    }
+}
+
+priv fn sync_io_of(move e: SyncClientError) -> std.sys.IoError {
+    match e {
+        SyncClientError.HttpStatus { status, message } => std.sys.IoError { kind: std.sys.IoKind.Other { code: status.to_i32() }, path: message },
+        SyncClientError.Incompatible { app } => std.sys.IoError { kind: std.sys.IoKind.Other { code: 426 }, path: sync_incompatible_message(app, "") },
+        SyncClientError.Transport { detail } => std.sys.IoError { kind: std.sys.IoKind.Other { code: 0 }, path: detail },
+        SyncClientError.Decoding { detail } => std.sys.IoError { kind: std.sys.IoKind.Other { code: 0 }, path: detail },
+    }
+}
+
+/// One sealed exchange (the oracle's `call`): seal, POST with the peer +
+/// version headers, status-check, open. Returns the response body as JSON.
+priv fn sync_http_call(
+    base: str,
+    path: str,
+    me: str,
+    key: [u8; 32],
+    body_json: str,
+    timeout_ms: u64,
+) -> Result<std.json.Value, SyncClientError> needs { SyncWireFetch, std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let now = std.sys.Clock.now() / 1_000_000u64
+    let sealed = sync_seal_json(key, now, body_json, sync_aad("req", path, me))?
+    let url = std.text.concat(base, path)
+    let req = SyncFetchRequest { method: "POST", url, peer_id: Option.Some(me.clone()), versioned: true, body: sealed, timeout_ms }
+    let sent: Option<SyncRawReply> = try { Option.Some(SyncWireFetch.send(req)?) } catch { std.sys.IoError { .. } => Option.None }
+    let reply = match sent {
+        Option.Some(r) => r,
+        Option.None => return Result.Err(SyncClientError.Transport { detail: "network error" }),
+    }
+    if reply.status == SYNC_INCOMPATIBLE_STATUS {
+        let app = sync_parse_incompatible(reply.text)
+        match app {
+            Option.Some(a) => return Result.Err(SyncClientError.Incompatible { app: a }),
+            Option.None => return Result.Err(SyncClientError.HttpStatus { status: reply.status, message: reply.text }),
+        }
+    }
+    if reply.status != 200u16 {
+        let message = if reply.status == 401u16 {
+            let stale = std.text.find(reply.text, "stale") catch { std.NotFound => 0u64 }
+            if stale > 0u64 { "Phone and Mac clocks are too far apart (check date & time)" } else { "This phone is no longer paired with the Mac" }
+        } else {
+            std.text.concat("Mac said ", std.text.concat("${reply.status}", std.text.concat(": ", sync_cap_str(reply.text, 80u64))))
+        }
+        return Result.Err(SyncClientError.HttpStatus { status: reply.status, message })
+    }
+    let opened = sync_open_json(key, reply.text, sync_aad("res", path, me))
+    match opened {
+        Option.None => Result.Err(SyncClientError.Decoding { detail: "bad seal" }),
+        Option.Some(o) => Result.Ok(o.body),
+    }
+}
+
+/// Exponential backoff with full jitter (the oracle's withRetry: 4 attempts,
+/// 300 ms base, 4 s cap). Throws (here: returns) the last error once out of
+/// attempts, or right away if it isn't retryable.
+priv fn sync_http_call_retry(
+    base: str,
+    path: str,
+    me: str,
+    key: [u8; 32],
+    body_json: str,
+    timeout_ms: u64,
+) -> Result<std.json.Value, SyncClientError> needs { SyncWireFetch, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { std.os.Errno, std.tasks.Cancelled, std.sys.IoError } {
+    let attempts = 4u64
+    let i = 0u64
+    while i < attempts {
+        let res = sync_http_call(base, path, me, key, body_json, timeout_ms)?
+        match res {
+            Result.Ok { value: v } => return Result.Ok(v),
+            Result.Err { error: e } => {
+                if !sync_client_retryable(e) || i + 1u64 >= attempts { return Result.Err(e) }
+                let cap0 = 300u64
+                let cap = cap0
+                let k = 0u64
+                while k < i && cap < 4000u64 {
+                    cap = cap * 2u64
+                    k += 1u64
+                }
+                if cap > 4000u64 { cap = 4000u64 }
+                let rnd = std.sys.Random.bytes(1)?
+                let r0 = if rnd.len() > 0u64 { rnd[0].to_u64() } else { 0u64 }
+                // cap * (0.5 + rnd/2), rnd ∈ [0, 1)
+                let sleep_ms = (cap * (128u64 + r0)) / 256u64
+                std.tasks.sleep(std.time.Duration { ns: sleep_ms.to_i64() * 1_000_000i64 })?
+            }
+        }
+        i += 1u64
+    }
+    fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 0 }, path: "retry exhausted" }
+}
+
+/// Retry + the transport-level failures folded into one Result (the layer
+/// ops' fails row stays `IoError`).
+priv fn sync_call_or_transport(
+    base: str,
+    path: str,
+    me: str,
+    key: [u8; 32],
+    body_json: str,
+    timeout_ms: u64,
+) -> Result<std.json.Value, SyncClientError> needs { SyncWireFetch, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    try { sync_http_call_retry(base, path, me, key, body_json, timeout_ms)? } catch {
+        std.os.Errno => Result.Err(SyncClientError.Transport { detail: "random failure" }),
+        std.tasks.Cancelled {} => Result.Err(SyncClientError.Transport { detail: "cancelled" }),
+        std.sys.IoError { .. } => Result.Err(SyncClientError.Transport { detail: "io failure" }),
+    }
+}
+
+/// A peer key string → the 32-byte key (a zero key on garbage; calls then
+/// fail at the Mac with 401, like the oracle's).
+priv fn sync_layer_key(key_b64: str) -> [u8; 32] {
+    match sync_b64_decode(key_b64) {
+        Option.Some(kv) => match sync_key32(kv.view_of()) {
+            Option.Some(k) => k,
+            Option.None => [0u8; 32],
+        },
+        Option.None => [0u8; 32],
+    }
+}
+
+/// The Mac as a Remote: every request retries on transient failures (all of
+/// them are safe to replay: reads are reads, applies are idempotent — same
+/// bytes to the same path, moves/deletes of something already moved/deleted
+/// are no-ops — and each attempt is freshly sealed, so the replay guard is
+/// happy).
+pub layer SyncRemote.Http(base: str, me: str, key_b64: str): SyncRemote needs { SyncWireFetch, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let key: [u8; 32] = sync_layer_key(key_b64)
+
+    fn manifest() -> std.Map<str, SyncEntry> fails { std.sys.IoError } {
+        let res = sync_call_or_transport(base, "/v1/manifest", me, key, "{}", 60_000u64)
+        match res {
+            Result.Ok { value: v } => match sync_wire_body<WireManifestRes>(v) {
+                Option.Some(r) => r.manifest,
+                Option.None => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "manifest decode" },
+            },
+            Result.Err { error: e } => fail sync_io_of(e),
+        }
+    }
+
+    fn get(paths: [str]) -> std.Map<str, Vec<u8>> fails { std.sys.IoError } {
+        let req_paths = Vec.new<str>()
+        let i = 0u64
+        while i < paths.len() {
+            req_paths.push(paths[i].clone())
+            i += 1u64
+        }
+        let body = std.json.encode(WireGetReq { paths: req_paths })
+        let res = sync_call_or_transport(base, "/v1/get", me, key, body, 60_000u64)
+        let files = match res {
+            Result.Ok { value: v } => match sync_wire_body<WireGetRes>(v) {
+                Option.Some(r) => r.files,
+                Option.None => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "get decode" },
+            },
+            Result.Err { error: e } => fail sync_io_of(e),
+        }
+        let out = std.Map.new<str, Vec<u8>>()
+        let keys = std.Map.keys(files)
+        let ki = 0u64
+        while ki < keys.len() {
+            let k = keys[ki].clone()
+            match std.Map.lookup_str(files, k.clone()) {
+                Option.Some(b64) => match sync_b64_decode(b64) {
+                    Option.Some(v) => std.Map.put(mut out, k, v),
+                    Option.None => (),
+                },
+                Option.None => (),
+            }
+            ki += 1u64
+        }
+        return out
+    }
+
+    fn apply(moves: [SyncMove], writes: [SyncApplyWrite], deletes: [str], delete_expect: std.Map<str, str>) -> std.Map<str, SyncEntry> fails { std.sys.IoError } {
+        let w_moves = Vec.new<WireMove>()
+        let mi = 0u64
+        while mi < moves.len() {
+            w_moves.push(WireMove { from: moves[mi].from.clone(), to: moves[mi].to.clone() })
+            mi += 1u64
+        }
+        let w_writes = Vec.new<WireWrite>()
+        let wi = 0u64
+        while wi < writes.len() {
+            let w = writes[wi]
+            w_writes.push(WireWrite {
+                path: w.path.clone(),
+                data: sync_b64_standard(w.data.view_of()),
+                hash: Option.Some(w.hash.clone()),
+                expect: w.expect.clone(),
+            })
+            wi += 1u64
+        }
+        let w_deletes = Vec.new<str>()
+        let di = 0u64
+        while di < deletes.len() {
+            w_deletes.push(deletes[di].clone())
+            di += 1u64
+        }
+        let de: Option<std.Map<str, str>> = if delete_expect.len() > 0u64 { Option.Some(delete_expect.clone()) } else { Option.None }
+        let body = std.json.encode(WireApplyReq { moves: w_moves, writes: w_writes, deletes: w_deletes, delete_expect: de })
+        let res = sync_call_or_transport(base, "/v1/apply", me, key, body, 120_000u64)
+        match res {
+            Result.Ok { value: v } => match sync_wire_body<WireApplyRes>(v) {
+                Option.Some(r) => r.manifest,
+                Option.None => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "apply decode" },
+            },
+            Result.Err { error: e } => fail sync_io_of(e),
+        }
+    }
+
+    fn chunk(path: str, offset: u64, length: u64) -> Option<SyncChunkResult> fails { std.sys.IoError } {
+        let body = std.json.encode(WireChunkReq { path: path.clone(), offset, length })
+        let res = sync_call_or_transport(base, "/v1/chunk", me, key, body, 60_000u64)
+        let c = match res {
+            Result.Ok { value: v } => match sync_wire_body<WireChunkRes>(v) {
+                Option.Some(r) => r,
+                Option.None => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "chunk decode" },
+            },
+            Result.Err { error: e } => fail sync_io_of(e),
+        }
+        if c.size < 0i64 { return Option.None }
+        let data = match sync_b64_decode(c.data) {
+            Option.Some(v) => v,
+            Option.None => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "chunk data" },
+        }
+        return Option.Some(SyncChunkResult { data, size: c.size.to_u64() })
+    }
+
+    fn put(req: SyncPutReq) -> SyncPutResult fails { std.sys.IoError } {
+        let data: Option<str> = match req.data {
+            Option.Some(d) => Option.Some(sync_b64_standard(d.view_of())),
+            Option.None => Option.None,
+        }
+        let body = std.json.encode(WirePutReq {
+            path: req.path.clone(),
+            hash: req.hash.clone(),
+            size: req.size,
+            offset: req.offset,
+            data,
+            expect: req.expect.clone(),
+        })
+        let res = sync_call_or_transport(base, "/v1/put", me, key, body, 60_000u64)
+        match res {
+            Result.Ok { value: v } => match sync_wire_body<WirePutRes>(v) {
+                Option.Some(r) => SyncPutResult { have: r.have, done: r.done, deferred: match r.deferred { Option.Some(true) => true, _ => false } },
+                Option.None => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "put decode" },
+            },
+            Result.Err { error: e } => fail sync_io_of(e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pairing + done + the progress poster + log persistence
+// ---------------------------------------------------------------------------
+
+/// The stored Mac peer record (client side).
+pub struct SyncMacPeer {
+    /// Mac device id
+    pub id: str,
+    pub name: str,
+    /// base64 32-byte key shared with this Mac
+    pub key: str,
+    pub hosts: Vec<str>,
+    pub port: u64,
+    /// host that answered last time
+    pub last_host: Option<str>,
+}
+
+pub enum SyncPairError {
+    Expired
+    InvalidKey
+    OtherDevice { host: str, outcome: str, status: Option<u16>, port: u64 }
+    NoReply { addresses: str, port: u64 }
+    Incompatible { app: SyncAppSide }
+    Failed { detail: str }
+}
+
+pub fn sync_pair_error_message(move e: SyncPairError) -> str {
+    match e {
+        SyncPairError.Expired => "That code expired. Show a new one on the Mac.",
+        SyncPairError.InvalidKey => "This pairing code has an invalid key. Show a new code on the Mac.",
+        SyncPairError.OtherDevice { host, outcome, status, port } => {
+            let s = match status {
+                Option.Some(v) => std.text.concat(", HTTP ", "${v}"),
+                Option.None => "",
+            }
+            std.text.concat(
+                "A device responded at ",
+                std.text.concat(
+                    host,
+                    std.text.concat(
+                        ":",
+                        std.text.concat(
+                            "${port}",
+                            std.text.concat(
+                                ", but it did not identify as this Mac (",
+                                std.text.concat(outcome, std.text.concat(s, "). Show a fresh QR code and check for a VPN or proxy intercepting local HTTP.")),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        }
+        SyncPairError.NoReply { addresses, port } => std.text.concat(
+            "No reply from this Mac at ",
+            std.text.concat(
+                addresses,
+                std.text.concat(
+                    " on port ",
+                    std.text.concat("${port}", ". Check the same non-guest network, then try with VPN/proxy off and allow Inkfish through the Mac firewall. See scan details for the addresses tried."),
+                ),
+            ),
+        ),
+        SyncPairError.Incompatible { app } => sync_incompatible_message(app, ""),
+        SyncPairError.Failed { detail } => detail,
+    }
+}
+
+/// Pair with a Mac from its QR. Returns the stored peer record.
+pub fn sync_pair_with_mac(
+    qr: SyncPair,
+    me_id: str,
+    me_name: str,
+    now: u64,
+    on_stage: (str) -> (),
+) -> Result<SyncMacPeer, SyncPairError> needs { SyncWireFetch, std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    if qr.exp < now { return Result.Err(SyncPairError.Expired) }
+    let kv = match sync_b64_decode(qr.key) {
+        Option.None => return Result.Err(SyncPairError.InvalidKey),
+        Option.Some(v) => v,
+    }
+    let key = match sync_key32(kv.view_of()) {
+        Option.None => return Result.Err(SyncPairError.InvalidKey),
+        Option.Some(k) => k,
+    }
+    on_stage("Looking for the Mac on this Wi-Fi…")
+    let probes = Vec.new<SyncDiscoveryProbe>()
+    let found = sync_find_mac_hello(qr.id, qr.hosts, Option.None, qr.port, |u| match u {
+        SyncDiscoveryUpdate.Probe { probe } => probes.push(probe.clone()),
+        _ => (),
+    })
+    match found {
+        Option.Some(pair) => {
+            let host = pair.0
+            let hello = pair.1
+            match sync_assert_compatible(hello, SYNC_SELF_VERSION) {
+                Option.Some(app) => Result.Err(SyncPairError.Incompatible { app }),
+                Option.None => {
+                    on_stage("Mac found. Completing secure pairing…")
+                    let base = std.text.concat(std.text.concat("http://", host.clone()), std.text.concat(":", "${qr.port}"))
+                    let body = std.json.encode(WirePairReq { name: me_name.clone() })
+                    let res = sync_http_call(base, "/v1/pair", me_id, key, body, 60_000u64)?
+                    match res {
+                        Result.Err { error: e } => match e {
+                            SyncClientError.Incompatible { app } => Result.Err(SyncPairError.Incompatible { app }),
+                            SyncClientError.HttpStatus { message, .. } => Result.Err(SyncPairError.Failed { detail: message }),
+                            SyncClientError.Transport { detail } => Result.Err(SyncPairError.Failed { detail }),
+                            SyncClientError.Decoding { detail } => Result.Err(SyncPairError.Failed { detail }),
+                        },
+                        Result.Ok { value: v } => match sync_wire_body<WirePairRes>(v) {
+                            Option.Some(pr) => Result.Ok(SyncMacPeer {
+                                id: pr.id,
+                                name: pr.name,
+                                key: qr.key.clone(),
+                                hosts: qr.hosts.clone(),
+                                port: qr.port,
+                                last_host: Option.Some(host),
+                            }),
+                            Option.None => Result.Err(SyncPairError.Failed { detail: "pair decode" }),
+                        },
+                    }
+                }
+            }
+        }
+        Option.None => {
+            // A device answered but wasn't this Mac? Say so; else list the
+            // addresses tried.
+            let responder: Option<SyncDiscoveryProbe> = Option.None
+            let pi = 0u64
+            while pi < probes.len() && responder is Option.None {
+                let pr = probes[pi].clone()
+                if pr.outcome is SyncProbeOutcome.OtherDevice || pr.outcome is SyncProbeOutcome.HttpError || pr.outcome is SyncProbeOutcome.InvalidResponse {
+                    responder = Option.Some(pr)
+                }
+                pi += 1u64
+            }
+            match responder {
+                Option.Some(pr) => Result.Err(SyncPairError.OtherDevice { host: pr.host, outcome: sync_probe_outcome_str(pr.outcome), status: pr.status, port: qr.port }),
+                Option.None => {
+                    let attempted = Vec.new<str>()
+                    let ai = 0u64
+                    while ai < probes.len() {
+                        let pr = probes[ai]
+                        if pr.phase is SyncDiscoveryPhase.QrAddresses && !sync_vec_has_str(attempted, pr.host.clone()) {
+                            attempted.push(pr.host.clone())
+                        }
+                        ai += 1u64
+                    }
+                    let address_list = if attempted.len() > 0u64 {
+                        let n = std.num.min<u64>(attempted.len(), 4u64)
+                        let joined = attempted[0].clone()
+                        let ji = 1u64
+                        while ji < n {
+                            joined = std.text.concat(joined, std.text.concat(", ", attempted[ji].clone()))
+                            ji += 1u64
+                        }
+                        joined
+                    } else {
+                        "no usable QR addresses"
+                    }
+                    let more = if attempted.len() > 4u64 {
+                        std.text.concat(" and ", std.text.concat("${attempted.len() - 4u64}", " more"))
+                    } else {
+                        ""
+                    }
+                    Result.Err(SyncPairError.NoReply { addresses: std.text.concat(address_list, more), port: qr.port })
+                }
+            }
+        }
+    }
+}
+
+/// End the session. `summary` (a PeerRun) shows in the Mac's sync history;
+/// older Macs ignore it.
+pub fn sync_mark_done(move base: str, move me: str, key: [u8; 32], summary: Option<SyncPeerRun>) -> Result<(), SyncClientError>
+    needs { SyncWireFetch, std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let body = match summary {
+        Option.Some(r) => std.json.encode(WireDoneReq { summary: Option.Some(r.clone()) }),
+        Option.None => "{}",
+    }
+    let res = sync_http_call(base, "/v1/done", me, key, body, 60_000u64)?
+    match res {
+        Result.Ok { .. } => Result.Ok(()),
+        Result.Err { error: e } => Result.Err(e),
+    }
+}
+
+// --- the progress poster (throttled, newest wins, last one always lands) ----
+
+pub struct SyncPosterTarget {
+    pub base: str,
+    pub me: str,
+    pub key: [u8; 32],
+    pub every_ms: u64,
+}
+
+pub struct SyncPosterState {
+    pub latest: Option<SyncProgressWire>,
+    pub last_sent: u64,
+    pub dead: bool,
+}
+
+pub fn sync_poster_new() -> std.sync.Shared<std.sync.Mutex<SyncPosterState>> {
+    std.sync.Shared.new_mutex(SyncPosterState { latest: Option.None, last_sent: 0u64, dead: false })
+}
+
+priv fn sync_poster_send(st: view std.sync.Shared<std.sync.Mutex<SyncPosterState>>, target: view SyncPosterTarget, now: u64) needs { SyncWireFetch, std.sys.Random, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    // The oracle's `send`: `if (!latest || inFlight || dead) return` — a dead
+    // poster never sends again (the 404 case keeps stashing, silently).
+    let take = std.sync.Shared.with_mutex(st, { s => {
+        let l = s.latest.clone()
+        s.latest = Option.None
+        (l, s.dead)
+    } })
+    let latest = take.0
+    if take.1 { return () }
+    match latest {
+        Option.None => (),
+        Option.Some(p) => {
+            std.sync.Shared.with_mutex(st, { s => { s.last_sent = now; () } })
+            let wire = SyncProgressWire {
+                stage: p.stage,
+                done: p.done,
+                total: p.total,
+                bytes_done: p.bytes_done,
+                bytes_total: p.bytes_total,
+                current: p.current.clone(),
+                started_at: p.started_at,
+                stage_at: p.stage_at,
+                sent_at: Option.Some(now),
+            }
+            let body = std.json.encode(WireProgressReq { progress: wire })
+            let res = sync_http_call(target.base, "/v1/progress", target.me, target.key, body, 5000u64)?
+            match res {
+                Result.Ok { .. } => (),
+                Result.Err { .. } => std.sync.Shared.with_mutex(st, { s => { s.dead = true; () } }),
+            }
+        }
+    }
+}
+
+/// Stash `p`; send now when the throttle window has passed (the oracle's
+/// timer becomes this check — recorded gap: no timer-driven re-send between
+/// posts; `sync_progress_flush` covers the last one).
+pub fn sync_progress_post(st: view std.sync.Shared<std.sync.Mutex<SyncPosterState>>, target: view SyncPosterTarget, now: u64, p: SyncProgressWire) needs { SyncWireFetch, std.sys.Random, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    let due = std.sync.Shared.with_mutex(st, { s => {
+        s.latest = Option.Some(SyncProgressWire {
+            stage: p.stage,
+            done: p.done,
+            total: p.total,
+            bytes_done: p.bytes_done,
+            bytes_total: p.bytes_total,
+            current: p.current.clone(),
+            started_at: p.started_at,
+            stage_at: p.stage_at,
+            sent_at: Option.Some(now),
+        })
+        s.dead || now >= s.last_sent + target.every_ms
+    } })
+    if due { sync_poster_send(st, target, now)? }
+}
+
+/// Always sends the newest value (the session's last post).
+pub fn sync_progress_flush(st: view std.sync.Shared<std.sync.Mutex<SyncPosterState>>, target: view SyncPosterTarget, now: u64) needs { SyncWireFetch, std.sys.Random, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    sync_poster_send(st, target, now)?
+}
+
+// --- log persistence (per-platform; the Blood side is a JSON file) ----------
+
+pub fn sync_log_load(path: str) -> Vec<SyncLogEntry> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let exists = std.sys.Fs.exists(path)?
+    if !exists { return Vec.new<SyncLogEntry>() }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.Malformed => "", _ => ? }
+    if text.len() == 0u64 { return Vec.new<SyncLogEntry>() }
+    return std.json.decode<Vec<SyncLogEntry>>(text)?
+}
+
+pub fn sync_log_save(path: str, entries: Vec<SyncLogEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(entries)
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// Load + collapse + cap + save — the whole persistence step.
+pub fn sync_log_append_saved(path: str, move e: SyncLogEntry, window_ms: u64) -> Vec<SyncLogEntry>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let log = sync_log_load(path)?
+    let next = sync_log_append_collapsed(log, e, window_ms)
+    sync_log_save(path, next)?
+    return next
+}

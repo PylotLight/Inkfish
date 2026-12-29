@@ -754,3 +754,126 @@ remote with fault injection) as service layers. 36 new tests; 154/154.
   server/client + log persistence + two-peers-real-sockets), no Mac sync
   panel (L4e) and no Android host (L4f) — "actual Mac/Android encrypted LAN
   sync" still awaits the device or an emulator.
+
+## L4d — Wire port: protocol v1 over HTTP, handler + client + engine-over-wire (`inkfish_core`) — 30 December 2026
+
+L4c gave the engine nothing but in-memory doubles to talk to. L4d is the
+wire: the Mac-side handler (`sync_wire_handle`, the transport-agnostic port
+of `server.ts`'s `createHandler`), the phone-side client (`client.ts`:
+sealed calls with a replay guard, jittered retries, discovery, pairing, the
+progress poster, mark-done), and `SyncRemote.Http` — the L4c engine's
+`SyncRemote` trait implemented over the wire, so the engine runs against a
+real Mac handler unchanged. Capstone: two Blood peers converging over real
+sockets (server thread + `http.serve_on` + `Client.Reactor`).
+
+### What ships
+
+- `core/sync_wire.blood` (2 493 lines) — compat (peer versions from loose
+  headers, the compat matrix, 426 bodies), progress (stages, percent/eta/
+  mb/secs/lines, `clean_run`/`clean_progress`, runs cap), log (entries,
+  cap-100, same-kind collapse, summarize, short errors), every wire
+  message (`@derive(std.Json)` with per-field renames/`omit_empty`),
+  `SyncWireState` + the handler (hello/pair/manifest/get/chunk/put/apply/
+  progress/done, nonce replay guard, 5-minute skew, changed/notes/
+  progress/finished drain sinks), `SyncWireApp` (the `http.App` layer for
+  `serve_on`), the `SyncWireFetch` service + its `.Http` layer over
+  `http.Call`, the `SyncRemote.Http` layer (4 attempts, 300 ms base, 4 s
+  cap, full jitter), pair/discovery/mark-done, the throttled progress
+  poster, and JSON-file log persistence.
+- `fixtures/sync/capture_wire.ts` → `wire_vectors.json` + `wire.blood.txt`:
+  23 wire samples through the real `createHandler` (fixed key, counting
+  nonces, fixed clock) — every endpoint's request + response JSON, plus the
+  compat/progress/log vectors rendered with the same canonical shows the
+  Blood tests mirror.
+- `core/sync_wire_tests.blood` (1 913 lines, 18 tests) — the pasted vector
+  block, the byte-exact wire-sample replay, the handshake/discovery/pair
+  suites (compat.test.ts + e2e.test.ts), the engine over the wire via
+  `SyncWireFetch.Direct` (e2e: pair/sync/merge/strangers + big-deletion
+  hold/keep/apply), poster + mark-done over the wire, the log-persistence
+  round-trip, and the two-peers-real-sockets capstone.
+- Package wiring: the `http` Dep (caps Clock/Fs/Net/Process/Random/
+  Scheduler) on `inkfish_core` + `apps/mac`; `package.lock` refreshed.
+- `core/sync_engine_tests.blood`: the Mem/Ci store layers `shift_remove` —
+  `std.Map.remove` moves the last entry into the hole while the oracle's
+  JS Map removes in place, and the sealed manifest bytes pin iteration
+  order.
+
+### The exit gates — how each passes
+
+- **Existing test vectors + parity**: 172/172 (154 at L4c + 18). All 23
+  wire samples are byte-exact: status, sealed body (nonce‖ct‖tag) and
+  unsealed JSON equal the oracle's `createHandler` output. The nonce
+  schedule is pinned too — 34 counting draws in the capture's call order,
+  including the pair sample's record re-seal.
+- **Actual encrypted LAN sync**: the socket capstone pairs via QR over
+  loopback HTTP (sealed envelopes, XChaCha20-Poly1305, AAD-bound) and
+  converges a 3-file vault (2 pulls + 1 daily merge), then idles. Real
+  Mac/Android hardware still waits on L4f (the Android toolchain is proven
+  since L4a).
+- **Conflict/no-loss repair over the wire**: concurrent different-line
+  edits merge on the cached base; same-line edits inline both alternatives
+  (no conflict copies); renames + a remote deletion propagate; a stranger
+  (wrong key) gets nothing and an unknown device is told "no longer
+  paired".
+- **Synthetic edits/secret/scratch not in the manifest**: the handler
+  filters with `safe_rel` + `sync_ignored` exactly like the oracle (same
+  pins as L4a/L4c).
+- **External provider failure safe**: transient statuses (≥500/408/429/422)
+  plus transport/decoding failures retry 4× with full jitter; auth/
+  handshake/bad-request failures don't; a Mac without `/v1/progress` (404)
+  makes the poster go quiet for the session, and flush always lands the
+  newest value.
+- **Unpair**: app-level (peer-record removal) — L4e.
+
+### Measurements (this machine, in-process, `Clock.Live`)
+
+- Sealed manifest round-trip (client seal + handler open/list/seal + client
+  open): **122 µs** in process (`SyncWireFetch.Direct`), **304 µs** over a
+  loopback socket (`SyncWireFetch.Http` + `serve_on`) — the HTTP framing +
+  thread hop cost ~180 µs per call here.
+- QR pairing over the socket: **<1 ms** (one discovery probe + the pair
+  call).
+- Fresh-phone convergence run over the socket (2 pulls + 1 merge, then the
+  idle plan): **~1 ms**.
+- Suite: **172/172** (158 executed + 14 cached); `check` ok; `audit` ok;
+  app `build` ok (the wire is not wired into the app yet — L4e).
+
+### Design notes worth keeping
+
+- **`http.App` is not Shareable** — it cannot be captured by a
+  `Thread.spawn` closure. The server thread's entry fn takes only `Shared`
+  handles as its argument and builds the `SyncWireApp` + `SyncFs.Ci`
+  layers *inside* the thread; the entry's `needs` (Net/Poll/Clock/Random)
+  resolve against the test's provide at the closure's definition site.
+- **`Shared.share()` yields the second handle** — one per thread (main
+  writes the stop flag, the server's tick reads it). Every `Shared` is
+  released exactly once, and `defer`/`errdefer` cover every exit path: the
+  linear check is per-path, so a `fail`/`?` early exit leaks nothing.
+- **`?` unwraps the `fails` row only** — a `Result`-returning fn's
+  `Result` survives `?`; the pair tests match `Result.Ok/Err` explicitly.
+- **The nonce schedule is a vector**: `Random.Fixed` (one nonce forever)
+  trips the replay guard on the second sealed call, so the wire tests use
+  a counting-nonce layer (0x7f-filled, last byte counts up) mirroring the
+  capture's `fixedRandom` — and the pair sample's record re-seal is
+  consumed as one more draw.
+- **Map order is wire order**: sealed manifest bytes pin `std.Map`
+  iteration (insertion order, but `remove` moves the last entry into the
+  hole) — hence `shift_remove` in the store layers.
+- **Two port bugs the vectors caught**: `lanSubnetPrefix` must return
+  THREE octets (`192.168.1`, the port returned two) and require exactly
+  four 1–3-digit octets ≤ 255; and `findMacHello` must only accept a probe
+  whose id matches — another device's hello is an outcome, not an answer.
+- **Recorded gaps vs the oracle** (module docstring): discovery probes
+  sequentially (results and probe outcomes match; wall time and in-flight
+  cancellation don't); the poster's background timer becomes a throttle
+  check on post (flush covers the last one); the server's promise lock is
+  implicit (one reactor turn per request); `SyncRemote.Http` errors fold
+  into `std.sys.IoError` (the HTTP status rides `path`); caps count bytes
+  (UTF-16 units in TS); `readRange` falls back to read+slice.
+
+### Not verified (carried forward)
+
+- All L1–L4c carries. Plus: no device yet (adb empty) — "actual
+  Mac/Android" sync waits on hardware or an emulator at L4f; the wire is
+  not yet in the Mac app (pair QR panel, sync panel, listener on dev port
+  47822, manifest exclusion gates, unpair) — L4e.

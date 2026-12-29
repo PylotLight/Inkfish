@@ -22,6 +22,10 @@ Planned sets:
   **L4c needs no capture**: the engine's parity cases are hand-ported from
   the TS test suites (converge/resilience/renames/e2e) into
   `core/sync_engine_tests.blood`.
+  **L4d adds** `capture_wire.ts` → `wire_vectors.json` + `wire.blood.txt`
+  (23 wire samples through the real `createHandler` — fixed key, counting
+  nonces, fixed clock — plus compat/progress/log parity vectors); the
+  generated block is pasted into `core/sync_wire_tests.blood`.
 - `editor/` — Markdown documents for the I0/I1 editor spike: IME/marked
   text, bidirectional text, 1k+ line notes, task boxes, fenced code.
 - `autosave/` — 400 ms debounce, flush-on-quit, conflict/diff3 cases.
@@ -31,5 +35,5 @@ Status: `vault/` landed with the L2 gate (synthetic Markdown vault: frontmatter,
 wikilinks + backlinks, relative links, tasks, quotes, a fenced block, tables,
 Obsidian + markdown images, hidden `.obsidian/` and a non-Markdown file the
 tree/manifest must exclude — the same shape `core/vault_tests.blood` seeds in
-MemFs). `sync/`, `editor/` and `autosave/` remain placeholders; capture scripts
-arrive with I4 (sync vectors).
+MemFs). `editor/` and `autosave/` remain placeholders; their capture scripts
+arrive with I4.

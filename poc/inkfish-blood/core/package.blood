@@ -6,5 +6,6 @@ Package {
         Dep { name: "ui.doc", source: .Blood }
         Dep { name: "ui.authority", source: .Blood }
         Dep { name: "syntax", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }
