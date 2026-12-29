@@ -1,0 +1,157 @@
+namespace fishkit_ui
+
+// Reusable macOS Liquid Glass app shell state and layout scaffolds.
+// Handles collapsible/resizable sidebars, hover-peek hysteresis, animated
+// right inspector shelves, and Settings two-column layouts.
+
+pub struct GlassShellState {
+    pub rail_pinned: bool = true
+    pub rail_expanded: bool = true
+    pub rail_width: f32 = RAIL_WIDTH_DEFAULT
+    pub rail_anim_w: f32 = RAIL_WIDTH_DEFAULT
+    pub shelf_open: bool = false
+    pub shelf_anim_w: f32 = CONTENT_INSET
+    pub last_anim_ns: u64 = 0u64
+    pub hover_leave_ns: u64 = 0u64
+    pub material: u32 = 0u32
+}
+
+pub fn GlassShellState.new(rail_pinned: bool, rail_w: f32, material: u32) -> GlassShellState {
+    let clamped = clamp_rail_width(rail_w)
+    let init_left = rail_width(rail_pinned, clamped)
+    GlassShellState {
+        rail_pinned
+        rail_expanded: rail_pinned
+        rail_width: clamped
+        rail_anim_w: init_left
+        shelf_open: false
+        shelf_anim_w: shelf_width(false)
+        last_anim_ns: 0u64
+        hover_leave_ns: 0u64
+        material: material % 4u32
+    }
+}
+
+pub fn GlassShellState.target_left_w(s: GlassShellState) -> f32 {
+    rail_width(s.rail_expanded, s.rail_width)
+}
+
+pub fn GlassShellState.left_w(s: GlassShellState) -> f32 {
+    if s.rail_anim_w > 0.0 { s.rail_anim_w } else { s.target_left_w() }
+}
+
+pub fn GlassShellState.target_right_w(s: GlassShellState) -> f32 {
+    shelf_width(s.shelf_open)
+}
+
+pub fn GlassShellState.right_w(s: GlassShellState) -> f32 {
+    if s.shelf_anim_w > 0.0 { s.shelf_anim_w } else { s.target_right_w() }
+}
+
+pub fn GlassShellState.toggle_rail(mut s: GlassShellState) {
+    s.rail_expanded = !s.rail_expanded
+    s.rail_pinned = s.rail_expanded
+    s.hover_leave_ns = 0u64
+}
+
+pub fn GlassShellState.toggle_shelf(mut s: GlassShellState) {
+    s.shelf_open = !s.shelf_open
+}
+
+pub fn GlassShellState.on_hover_move(mut s: GlassShellState, x_pt: i32, now_ns: u64) -> bool {
+    if s.rail_pinned { return false }
+    let want = rail_hover_expanded(false, s.rail_expanded, x_pt, s.target_left_w())
+    if want && !s.rail_expanded {
+        s.rail_expanded = true
+        s.hover_leave_ns = 0u64
+        return true
+    } else if want && s.rail_expanded {
+        s.hover_leave_ns = 0u64
+    } else if !want && s.rail_expanded && s.hover_leave_ns == 0u64 {
+        s.hover_leave_ns = now_ns
+    }
+    false
+}
+
+pub fn GlassShellState.tick_hover_collapse(mut s: GlassShellState, now_ns: u64, drag_active: bool) -> bool {
+    if !s.rail_pinned && s.rail_expanded && !drag_active && s.hover_leave_ns != 0u64 && now_ns >= s.hover_leave_ns && now_ns - s.hover_leave_ns >= 100_000_000u64 {
+        s.rail_expanded = false
+        s.hover_leave_ns = 0u64
+        return true
+    }
+    false
+}
+
+// Advances sidebar and shelf width animations. Returns (changed, still_anim).
+pub fn GlassShellState.step_anim(mut s: GlassShellState, now_ns: u64) -> (bool, bool) {
+    let dt_s: f32 = if s.last_anim_ns != 0u64 && now_ns > s.last_anim_ns {
+        (now_ns - s.last_anim_ns).to_f32() / 1_000_000_000.0
+    } else {
+        0.016
+    }
+    let tl = s.target_left_w()
+    let tr = s.target_right_w()
+    let next_left = step_width_anim_dt(s.rail_anim_w, tl, dt_s, 18.0)
+    let next_right = step_width_anim_dt(s.shelf_anim_w, tr, dt_s, 18.0)
+    let changed = next_left != s.rail_anim_w || next_right != s.shelf_anim_w
+    let still_anim = next_left != tl || next_right != tr
+    s.rail_anim_w = next_left
+    s.shelf_anim_w = next_right
+    s.last_anim_ns = if still_anim { now_ns } else { 0u64 }
+    (changed, still_anim)
+}
+
+// Adaptive poll timeout for `Window.poll_window`: 16 ms during active animations
+// or Blood frame requests, 25 ms while hover-leave grace is pending, and a long
+// sleep (default 30 s) when completely idle. Native events and `post_event` wake
+// `poll_window` immediately (0 ms latency).
+pub fn GlassShellState.poll_wait_ms(s: GlassShellState, scene_wants_frame: bool, still_anim: bool, idle_ms: u64 = 30_000u64) -> u64 {
+    if still_anim || scene_wants_frame { return 16u64 }
+    if !s.rail_pinned && s.rail_expanded && s.hover_leave_ns != 0u64 { return 25u64 }
+    if idle_ms < 16u64 { 16u64 } else { idle_ms }
+}
+
+pub fn glass_window_apply(mut sh: ui.Window, material: GlassMaterial, theme: ui.tokens.Theme) -> bool needs { ui.WindowHost } {
+    sh.set_glass(glass_knobs(material, theme))
+}
+
+@inline
+pub fn topbar_frame<Msg>(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.row("topbar", ui.Box.row(4.0).with_size(.Fill, .Fixed { pt: TOOLBAR_HEIGHT }).with_pad_xy(10.0, 0.0).with_align(.Center)) { mut v =>
+        v.spacer("lights", .Fixed { pt: TRAFFIC_LIGHTS_W }, .Fill)
+        body(mut v)
+    }
+}
+
+@inline
+pub fn inspector_frame<Msg>(
+    mut v: ui.View<Msg>,
+    width: f32,
+    header: |mut ui.View<Msg>| -> (),
+    body: |mut ui.View<Msg>| -> (),
+) {
+    v.col("shelf_outer", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 4.0 }.with_pad(ui.Insets { top: 4.0, left: 8.0, right: 8.0, bottom: 6.0 })) { mut v =>
+        v.row("shelf_hdr", ui.Box.row(3.0).with_size(.Fill, .Hug).with_align(.Center)) { mut v =>
+            header(mut v)
+        }
+        body(mut v)
+    }
+}
+
+@inline
+pub fn settings_frame<Msg>(
+    mut v: ui.View<Msg>,
+    theme: ui.tokens.Theme,
+    nav: |mut ui.View<Msg>| -> (),
+    body: |mut ui.View<Msg>| -> (),
+) {
+    v.row("settings_page", ui.Box.fill().with_pad(ui.Insets { top: 16.0, left: 20.0, right: 24.0, bottom: 16.0 }).with_gap(24.0)) { mut v =>
+        v.col("set_nav", ui.Box { w: .Fixed { pt: 186.0 }, h: .Fill, gap: 4.0 }) { mut v =>
+            nav(mut v)
+        }
+        vsep(mut v, "set_vsep", theme)
+        v.scroll("set_body", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }.with_pad(ui.Insets { top: 4.0, left: 4.0, right: 16.0, bottom: 24.0 })) { mut v =>
+            body(mut v)
+        }
+    }
+}

@@ -1,0 +1,201 @@
+namespace fishkit_ui
+
+// Shared Fish macOS window geometry and custom host-event constants.
+// Used by Surffish and reusable by future Fish apps (notes, status, etc.).
+
+pub const TOOLBAR_HEIGHT: f32 = 44.0
+pub const TRAFFIC_LIGHTS_W: f32 = 68.0
+pub const RAIL_COLLAPSED_W: f32 = 56.0
+pub const RAIL_WIDTH_MIN: f32 = 164.0
+pub const RAIL_WIDTH_MAX: f32 = 350.0
+pub const RAIL_WIDTH_DEFAULT: f32 = 220.0
+pub const SHELF_OPEN_W: f32 = 264.0
+pub const CONTENT_INSET: f32 = 8.0
+
+pub fn clamp_rail_width(w: f32) -> f32 {
+    if w < RAIL_WIDTH_MIN { RAIL_WIDTH_MIN }
+    else if w > RAIL_WIDTH_MAX { RAIL_WIDTH_MAX }
+    else { w }
+}
+
+// Sidebar hover reveal: a pinned-open rail always stays expanded. An
+// unpinned rail expands while the pointer is over the collapsed icon rail
+// (or within the expanded sidebar) and collapses once the pointer moves
+// comfortably past the sidebar's right edge into the page.
+pub fn rail_hover_expanded(pinned: bool, expanded: bool, x_pt: i32, wide_w: f32) -> bool {
+    if pinned { return true }
+    // The shell reports mouseExited (pointer crossed onto a native sibling
+    // WKWebView or left the window) as EV_MOVE at (-1, -1): collapse.
+    if x_pt < 0i32 { return false }
+    if !expanded { return x_pt < 56i32 }
+    x_pt <= wide_w.to_i32() + 14i32
+}
+
+// Custom HostEvent kinds posted from native AppKit/WebKit adapters via
+// `blood_ui_post_event(host, kind, mods, a, b)` to wake Blood immediately
+// without polling timers.
+pub const FISH_EV_WAKE: u32 = 200u32
+pub const FISH_EV_CMD: u32 = 201u32
+
+// Command codes delivered in `ev.a` when `ev.kind == FISH_EV_CMD`.
+pub const CMD_NEW_TAB: i32 = 1i32
+pub const CMD_CLOSE_TAB: i32 = 2i32
+pub const CMD_REOPEN_CLOSED: i32 = 3i32
+pub const CMD_TOGGLE_RAIL: i32 = 4i32
+pub const CMD_TOGGLE_SHELF: i32 = 5i32
+pub const CMD_TOGGLE_FIND: i32 = 6i32
+pub const CMD_ZOOM_IN: i32 = 7i32
+pub const CMD_ZOOM_OUT: i32 = 8i32
+pub const CMD_ZOOM_RESET: i32 = 9i32
+pub const CMD_SELECT_INDEX: i32 = 10i32
+pub const CMD_NEXT_TAB: i32 = 11i32
+pub const CMD_PREV_TAB: i32 = 12i32
+pub const CMD_TOGGLE_PIN: i32 = 13i32
+pub const CMD_DUPLICATE_TAB: i32 = 14i32
+pub const CMD_NEW_PRIVATE_TAB: i32 = 15i32
+pub const CMD_TOGGLE_PALETTE: i32 = 16i32
+pub const CMD_NAVIGATE_INPUT: i32 = 17i32
+pub const CMD_RESIZE_RAIL: i32 = 18i32
+pub const CMD_TOGGLE_SETTINGS: i32 = 19i32
+pub const CMD_OPEN_URL_TAB: i32 = 20i32
+pub const CMD_ACTIVATE_TAB_ID: i32 = 21i32
+pub const CMD_ADBLOCK_READY: i32 = 22i32
+pub const CMD_SLEEP_TAB: i32 = 23i32
+pub const CMD_OPEN_GLANCE: i32 = 24i32
+pub const CMD_GLANCE_PROMOTE: i32 = 25i32
+pub const CMD_GLANCE_CLOSE: i32 = 26i32
+pub const CMD_RELOAD_TAB: i32 = 27i32
+pub const CMD_BOOKMARK_TAB: i32 = 28i32
+pub const CMD_READING_TAB: i32 = 29i32
+pub const CMD_COPY_CLEAN_TAB: i32 = 30i32
+pub const CMD_MOVE_TAB_SPACE: i32 = 31i32
+pub const CMD_CLOSE_OTHER_TABS: i32 = 32i32
+pub const CMD_OPEN_SETTINGS_SECTION: i32 = 33i32
+pub const CMD_TOGGLE_EXT_PIN: i32 = 34i32
+pub const CMD_ABORT_SLEEP_AUDIO: i32 = 35i32
+pub const CMD_NEWTAB_PIN_ADD: i32 = 36i32
+pub const CMD_NEWTAB_PIN_REMOVE: i32 = 37i32
+pub const CMD_PIN_TAB_TO_NEWTAB: i32 = 38i32
+pub const CMD_TOGGLE_INSPECTOR: i32 = 39i32
+pub const CMD_RELOAD_EXTENSIONS: i32 = 40i32
+
+// Smooth critically-damped width interpolation for sidebar & shelf transitions.
+pub fn step_width_anim(current: f32, target: f32, factor: f32) -> f32 {
+    let diff = target - current
+    let adiff = if diff < 0.0 { -diff } else { diff }
+    if adiff <= 0.5 { return target }
+    let f = if factor < 0.05 { 0.05 } else if factor > 1.0 { 1.0 } else { factor }
+    current + diff * f
+}
+
+// Pure-Blood exp(-x) approximation accurate to <1e-5 on [0, 4] (max error
+// ~1.1e-6). Returns 1.0 for x <= 0.0 and 0.0 for x >= 20.0. Uses x / 16 range
+// reduction with a degree-6 Taylor polynomial for exp(t), squared 4 times and
+// inverted so all polynomial terms stay positive with no cancellation.
+priv fn exp_neg(x: f32) -> f32 {
+    if x <= 0.0 { return 1.0 }
+    if x >= 20.0 { return 0.0 }
+    let t = x * 0.0625
+    let p = 1.0 + t * (1.0 + t * (0.5 + t * (0.16666667 + t * (0.041666668 + t * (0.008333334 + t * 0.0013888889)))))
+    let p2 = p * p
+    let p4 = p2 * p2
+    let p8 = p4 * p4
+    let p16 = p8 * p8
+    1.0 / p16
+}
+
+// Framerate-independent exponential width interpolation. Clamps `dt_s` to
+// [0.001, 0.050] and `speed` to [0.1, 60.0], then advances by
+// `alpha = 1.0 - exp(-speed * dt)`. Snaps directly to `target` when the
+// distance is <= 0.35 pt either before or after the step.
+pub fn step_width_anim_dt(current: f32, target: f32, dt_s: f32, speed: f32) -> f32 {
+    let diff = target - current
+    let adiff = if diff < 0.0 { -diff } else { diff }
+    if adiff <= 0.35 { return target }
+    let dt = if dt_s < 0.001 { 0.001 } else if dt_s > 0.050 { 0.050 } else { dt_s }
+    let sp = if speed < 0.1 { 0.1 } else if speed > 60.0 { 60.0 } else { speed }
+    let alpha = 1.0 - exp_neg(sp * dt)
+    let next_w = current + diff * alpha
+    let rem = target - next_w
+    let arem = if rem < 0.0 { -rem } else { rem }
+    if arem <= 0.35 { return target }
+    next_w
+}
+
+pub fn rail_width(expanded: bool, saved_width: f32) -> f32 {
+    if expanded { clamp_rail_width(saved_width) } else { RAIL_COLLAPSED_W }
+}
+
+pub fn shelf_width(open: bool) -> f32 {
+    if open { SHELF_OPEN_W } else { CONTENT_INSET }
+}
+
+pub fn content_rect(vw: f32, vh: f32, rail_w: f32, shelf_w: f32) -> ui.Rect {
+    let w = vw - rail_w - shelf_w
+    let h = vh - TOOLBAR_HEIGHT - CONTENT_INSET
+    ui.Rect.new(rail_w, TOOLBAR_HEIGHT, if w > 0.0 { w } else { 0.0 }, if h > 0.0 { h } else { 0.0 })
+}
+
+// Truncates a tab title cleanly for the sidebar rail.
+pub fn truncate_label(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    if max_bytes <= 3u64 { return s[0u64..s.floor_char_boundary(max_bytes)].clone() }
+    let cut = s.floor_char_boundary(max_bytes - 1u64)
+    let prefix = s[0u64..cut]
+    "$prefix…"
+}
+
+// Host with a leading "www." label stripped (case-insensitive), so the
+// favicon badge keys off the registrable name: www.github.com -> github.com.
+pub fn badge_host(host: str) -> str {
+    let h = host.trim()
+    if h.len() > 4u64 {
+        let w0 = h.byte(0u64)
+        let w1 = h.byte(1u64)
+        let w2 = h.byte(2u64)
+        let is_w = w0 == 119u8 || w0 == 87u8
+        let is_w2 = w1 == 119u8 || w1 == 87u8
+        let is_w3 = w2 == 119u8 || w2 == 87u8
+        if is_w && is_w2 && is_w3 && h.byte(3u64) == 46u8 {
+            return h[4u64..h.len()].clone()
+        }
+    }
+    h.clone()
+}
+
+// One-letter favicon monogram for a host: first alphanumeric of the
+// www-stripped host, uppercased. Mirrors the NSH hostInitial fallback.
+pub fn site_monogram(host: str) -> str {
+    let h = badge_host(host)
+    for i in 0u64..h.len() {
+        let b = h.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            let up = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+            let buf = std.bytes.Bytes.with_capacity(1u64)
+            buf.push_byte(up)
+            return buf.to_str() catch { std.Malformed { .. } => "S" }
+        }
+        if b >= 65u8 && b <= 90u8 {
+            let buf = std.bytes.Bytes.with_capacity(1u64)
+            buf.push_byte(b)
+            return buf.to_str() catch { std.Malformed { .. } => "S" }
+        }
+        if b == 46u8 { break }
+    }
+    "S"
+}
+
+// One-character uppercase monogram for collapsed rail tabs.
+pub fn tab_monogram(title: str, fallback_index: u64) -> str {
+    let trimmed = title.trim()
+    if !trimmed.is_empty() {
+        let b = trimmed.byte(0u64)
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            let up = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+            let buf = std.bytes.Bytes.with_capacity(1u64)
+            buf.push_byte(up)
+            return buf.to_str() catch { std.Malformed { .. } => "${fallback_index + 1u64}" }
+        }
+    }
+    "${fallback_index + 1u64}"
+}

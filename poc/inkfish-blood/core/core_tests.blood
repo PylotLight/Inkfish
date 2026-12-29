@@ -1,0 +1,9 @@
+namespace inkfish_core
+
+// I0 scaffold proof: the workspace checks and tests. The real domain (note
+// identity, parsing, routing, editor ops, revisions — design doc section 3)
+// lands in I2 against fixtures/, so this member stays honest until then.
+
+test "inkfish_core scaffold is alive" {
+    assert 2u32 + 2u32 == 4u32
+}
