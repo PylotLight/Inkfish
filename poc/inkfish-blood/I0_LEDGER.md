@@ -333,3 +333,135 @@ tags, search and safe autosave; daily/inbox capture after basic editor parity**
 - **Image assets** — `![..](..)` / `![[..]]` parse and render as labelled
   placeholders; actual image loading/resizing (the oracle's `ImageWidget`) waits
   for the asset pipeline.
+
+## L3 — Live basic daily driver (`inkfish_core` + `apps/mac`) — 30 December 2026
+
+Branch `feat/blood-live-workbench`. The L3 row of `docs/INKFISH_LIVE_WORKBENCH.md`
+§5: **folder/standalone file explorer, recent local roots, basic
+syntax/highlight, search, tabs/split, markdown rendering, local terminal —
+root trust and explicit PTY launch**. Toolchain unchanged: Blood 0.0.26
+(#26b18274, release `5e39bf1d`), arm64 macOS 27.3.1, CLT SDK 27.3, clang 21.0.0.
+New package deps: `ui.terminal` (caps Clock/Fs/Net/Process/Random/Scheduler +
+ffi), `syntax` (pure), `pty` (direct — its allow_ffi lives on the Dep edge; the
+`via: ["ui.terminal","pty"]` grant is removed as excess), `vt` transitively;
+`pkg lock` 20 verified dependencies.
+
+### The four exit gates — how each passes
+
+1. **Open arbitrary .md/.blood/.env/text file without a project picker.**
+   `open_path` reads + registers + activates directly (no panel); the Live rail
+   adds the workspace tree (⌘⇧K opens a folder, palette too). Test: all four
+   kinds open standalone (no workspace set) — `.env`, `app.blood`,
+   `readme.txt`, `notes.md`.
+2. **No changes on open.** Every open above asserts `!is_dirty` — the record
+   opens clean at the file's revision (autosave/external-guard only engage
+   after a real edit).
+3. **`.env` doesn't sync/index.** The vault side is unchanged policy:
+   `vault_shown` skips hidden entries and the manifest allowlists Markdown only
+   (test: `/v/.env` is neither tree-shown nor manifested — 1 entry). The
+   workspace side shows and searches it (`.env` in `ws_nodes`, corpus hit for
+   "SECRET") — a read model rebuilt on open/refresh, never a persistent cache.
+4. **CLI session survives view/mode switch and terminal hide.** One test drives
+   the whole arc with a REAL PTY (`/bin/sh -c "echo hello; sleep 30"`):
+   spawn → pump → the rendered pane contains "hello" → mode switch to Notes →
+   still there → hide (`panel_open = false`) → gone from the draw → re-show →
+   the same scrollback → explicit close kills the PTY and drops the pane.
+
+### The highlighting decision (L3, revisits the L0 verdict)
+
+The 0.0.26 editor field takes ONE `StyleId` (`editor_in_styled`) — there is no
+per-range decoration in `ui.doc` at this version. So the `syntax` package's
+line lexer (13 languages, incremental `Lexer` across lines) powers a
+**highlighted CODE projection in the Live preview split**, mirroring the
+Markdown projection over `md_render`, and the editor field itself gets
+per-language mono styling (`draw_editor` → `editor_in_styled` with FACE_MONO
+for any non-plain language; Markdown/text keep the body font). Inline editor
+highlighting waits for engine range styles (L5+). The Live split now: `.md` →
+Markdown projection, code → syntax projection; Scratch keeps the second
+`editor_in` split (one buffer, two selection/scroll projections).
+
+### What ships
+
+| File | Role |
+| ---- | ---- |
+| `core/explorer.blood` | `workspace_scan` (BFS; dot-DIRs skipped, dot-FILES like `.env` shown; dirs-first ci sort; 1000-node cap), `workspace_corpus` (400 files / 256 KB caps), `push_recent` (newest-first, ci dedup, cap 8), `recents_path` (`INKFISH_RECENTS` → `$HOME/.config/inkfish-dev/recents.txt`) / `recents_load` / `recents_save` |
+| `core/codeview.blood` | `code_lang_for` (suffix → `syntax` language name; `.env`/toml/yaml → config), `code_split_lines`, `code_render` — ONE incremental lexer across all lines, gaps → `.Plain`, adjacent same-tone segments merged; the byte invariant (every source byte in exactly one segment) is tested |
+| `core/term.blood` | `shell_program` (`$SHELL` → `/bin/zsh` fallback), `term_launch_allowed` (cwd under an explicitly trusted root; standalone files never launch) |
+| `core/session.blood` | `SessionState.recent_roots` (loaded at start, saved on every folder open) |
+| `core/commands.blood` | `terminal.kill`, `terminal.toggle`, `workspace.refresh` registered (L1's `terminal.new` finally wired) |
+| `apps/mac/main.blood` | The Live rail (`draw_workspace_rail`: tree + search box/hits over the workspace corpus + Recent roots), the terminal bottom panel (`draw_terminal_panel`: header with Close/Hide + `ui.terminal.view_pane` over the published snapshot), the terminal plumbing (`term_spawn`/`term_new_cmd`/`term_pump`/`term_route`/`term_kill`/`term_store`/`term_drain`), the code preview (`draw_code_preview` + `code_seg_style` tone→palette mapping), mono editor styling, ⌘⇧K Open Folder + ⌃\` New Terminal chords, `INKFISH_WORKSPACE` env parity, recents load/save, EV_RESIZE window-size tracking, `term_pump` per loop iteration, terminal close on quit |
+| `apps/mac/{package.blood}`, `workspace.blood`, `package.lock` | `ui.terminal` + `syntax` + `pty` deps; ui.terminal's transitive grants (http/schedule/tls/tls.io); lock re-resolved (20 deps) |
+| `core/{explorer,codeview,term}_tests.blood`, `apps/mac/app_tests.blood` | 16 new headless tests: scan/corpus/recents (+round-trip, +Env.Fixed path), token tones/byte-invariant/merging/edges (+throughput), shell lookup/trust gate, and the four app gates above |
+
+### Modules reused vs written
+
+- **Reused — Blood `ui.terminal` 0.0.26:** `PaneState` (new/feed/tick/
+  handle_input/flush_snapshot/resize inputs), `LocalSession` (spawn/
+  poll_read/send/resize/kill_and_close), `translate_host_event` +
+  `InputTracker`/`ClickTracker`/`InputContext`/`CellMetrics`/`HostPlatform`,
+  `view_pane` (the rendered pane), `PaneAction`/`PollRead`/`ThemeKind`.
+- **Reused — Blood `syntax` 0.0.26:** `start(lang)`, `lex_line` (incremental,
+  one lexer across lines), `Span`/`Tone` (16 tones), `lang_from_name`'s
+  vocabulary. Pure — zero allocation beyond the caller's Vec.
+- **Reused — Blood `pty` 0.0.26:** `PtySys` (forkpty + resize + signal),
+  `LocalSession`'s transport (O_NONBLOCK master, TERM/COLORTERM overlay).
+- **Reused — vendored `fishkit_ui`:** `list_row`, `symbol_button`,
+  `section_label`, `body_label`, `text_input`, `truncate_label`, `palette`.
+- **Written this slice:** the three new core modules + tests, the app's L3
+  wiring (rail, panel, pump/route, code preview), the L3 commands.
+
+### Measurements (this machine, not donor numbers)
+
+| Check | Result |
+| ----- | ------ |
+| `bash build.sh build` / `audit` | **ok** — binary rebuilt; audit ok (lock origin, vendored digests) |
+| `bash build.sh test` | **92/92 passed** (16 new: 5 explorer + 5 codeview + 2 term + 4 app) |
+| Code projection cost | **58 534-byte synthetic blood file → 1 920 rendered lines in 6 ms** (measured in-test; the L2 md_render comparison: 47 518 B → 1 956 lines in 3 ms — the lexer is heavier, same order) |
+| Terminal time-to-first-output | **0 ms / 658 non-blocking pumps** after spawn (real PTY child `/bin/sh -c "echo hello; sleep 30"`; the pump is a spin, not a sleep) |
+| Terminal survival | mode switch + hide + re-show all driven headlessly with the real PTY; close reaps the child (`kill_and_close`) |
+| Live window | PID 29251 with `INKFISH_VAULT=out/test-vault` + `INKFISH_WORKSPACE=out/test-work`: healthy, empty stderr, **~78–88 MB RSS** over 30 s, window w1858 registered (bounds 0×0 under the screen lock, as in L1/L2) |
+
+### Design notes worth keeping
+
+- **The linear PTY lives outside `AppState`.** `Pty.guard` is linear, and
+  `Scene.step_with` requires `Discard` on the app type — so `TermHost` (pane +
+  tracker + focus + eof) stays in `AppState` while the `LocalSession` is
+  threaded as a `pty_slot` parameter through every terminal function, taken out
+  with `std.mem.replace` and put back through `term_store` — which match-
+  consumes the slot's old value, because the linear contract wants every value
+  consumed exactly once (spiked: plain assignment and bare `let _ = replace`
+  are both refused; take-out + match-consume passes).
+- **The panel is a projection of session state, mode-independent.** Drawing
+  depends on `term.is_some() && live.panel_open` — a mode switch or a hide
+  never touches the PTY or the scrollback; only the explicit Close kills.
+  (The acceptance matrix's "long running shell survives mode switch,
+  hide/show" is that test.)
+- **Focus lives on the panel rect.** The engine exposes no node-rect query at
+  0.0.26, so the click-focus zone is derived from the tracked window size
+  (EV_RESIZE) + the PANEL/STATUS constants. A click inside focuses the pane
+  (events then go `translate_host_event` → `handle_input` → actions → PTY,
+  bypassing `route_event`); a click outside defocuses AND routes, so rail/tree
+  clicks keep working while the pane owns the keyboard. Consequence, recorded:
+  **mode-switch chords need a click first** while the terminal is focused.
+- **The code projection has the same one-frame lag as the Markdown one** — it
+  renders `s.active_text` (the Decl read path, refreshed every tick), never the
+  editor's in-flight state. One revision, two projections, as in L2.
+- **IM into the pane is wired but undriven** — `Window.ime_preedit` feeds
+  `translate_host_event` on EV_PREEDIT/EV_COMMIT; the headless tests don't
+  exercise it.
+
+### Not verified (carried forward)
+
+- **No pixel capture** (L1/L2 carry) — screen locked, window on another Space;
+  the live terminal is likewise not clicked: spawn/pump/render/survival are
+  verified headlessly with a real PTY, not by a live ⌃\` keypress.
+- **Live chord cases** (L1/L2 carry) — ⌘⇧K / ⌃\` bindings assume the reported
+  char case tracks modifiers; not observed end-to-end live.
+- **Terminal clipboard/bell surfaces** — `PaneAction.CopyText`/`Bell` are
+  recorded by the pane but have no app surface yet (no clipboard wiring at
+  L3); search-in-pane (`set_find_query`) is available but not driven.
+- **Workspace watching** — the tree/corpus are read models rebuilt on open /
+  refresh / file open; no FS watcher (L4 territory, with sync).
+- **Caret / selection paint, click-to-position, Up/Down nav** (L1/L2 carry) —
+  still open in the editor field.
+- **Image assets** (L2 carry) — unchanged.

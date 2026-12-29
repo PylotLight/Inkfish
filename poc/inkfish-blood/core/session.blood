@@ -75,8 +75,12 @@ pub struct SessionState {
     pub vault_roots: Vec<str>
     /// The chosen workspace root for Live ("" = standalone files, no folder).
     pub workspace: str
-    /// Explicitly trusted roots (LSP may launch there); remembered locally.
+    /// Explicitly trusted roots (LSP may launch there; the terminal launches
+    /// there); remembered locally.
     pub trusted_roots: Vec<str>
+    /// Recent workspace roots, newest first (loaded at start, saved on every
+    /// folder open — `explorer.blood`'s recents file).
+    pub recent_roots: Vec<str>
 }
 
 pub fn SessionState.new() -> SessionState {
@@ -88,6 +92,7 @@ pub fn SessionState.new() -> SessionState {
         vault_roots: Vec.new<str>()
         workspace: ""
         trusted_roots: Vec.new<str>()
+        recent_roots: Vec.new<str>()
     }
 }
 

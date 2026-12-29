@@ -1,0 +1,149 @@
+/// The Live code projection — design §5 L3 ("basic syntax/highlight"). The
+/// 0.0.26 editor field carries ONE style (no per-range decoration), so the
+/// `syntax` package's line lexer powers a highlighted CODE projection in the
+/// Live preview split (mirroring the Markdown projection over `md_render`),
+/// and the editor field itself gets per-language mono styling. Inline editor
+/// highlighting waits for engine range styles.
+///
+/// `code_render` is incremental: ONE `syntax.Lexer` runs across all lines, so
+/// multi-line constructs (open strings/comments per the lexer's state machine)
+/// stay coherent — the same contract `pkg/syntax` documents for `lex_line`.
+namespace inkfish_core
+
+/// One highlighted segment: a byte-exact slice of the source line and its tone.
+pub struct CodeSeg {
+    pub text: str
+    pub tone: syntax.Tone
+}
+
+/// One rendered line: segments in source order, adjacent same-tone runs merged.
+pub struct CodeLine {
+    pub segs: Vec<CodeSeg>
+}
+
+/// The syntax language name for a path ("" / unknown → "plain"). Suffix-matched
+/// on the lowercased path, the way the vault classifies Markdown.
+pub fn code_lang_for(path: str) -> str {
+    let lower = text_lower_ascii(path)
+    if lower.ends_with(".blood") { return "blood" }
+    if lower.ends_with(".rs") { return "rust" }
+    if lower.ends_with(".swift") { return "swift" }
+    if lower.ends_with(".kt") || lower.ends_with(".kts") { return "kotlin" }
+    if lower.ends_with(".ts") || lower.ends_with(".tsx") || lower.ends_with(".js")
+        || lower.ends_with(".jsx") || lower.ends_with(".mjs") || lower.ends_with(".cjs")
+        || lower.ends_with(".mts") || lower.ends_with(".cts") { return "typescript" }
+    if lower.ends_with(".py") || lower.ends_with(".py3") { return "python" }
+    if lower.ends_with(".sh") || lower.ends_with(".bash") || lower.ends_with(".zsh")
+        || lower.ends_with(".ksh") || lower.ends_with(".fish") { return "shell" }
+    if lower.ends_with(".json") || lower.ends_with(".jsonc") || lower.ends_with(".json5") { return "json" }
+    if lower.ends_with(".c") || lower.ends_with(".h") || lower.ends_with(".m")
+        || lower.ends_with(".mm") || lower.ends_with(".cc") || lower.ends_with(".cpp")
+        || lower.ends_with(".cxx") || lower.ends_with(".hpp") || lower.ends_with(".objc") { return "c" }
+    if lower.ends_with(".sql") || lower.ends_with(".mysql") || lower.ends_with(".plsql")
+        || lower.ends_with(".pgsql") || lower.ends_with(".sqlite") { return "sql" }
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") || lower.ends_with(".toml")
+        || lower.ends_with(".env") || lower.ends_with(".ini") || lower.ends_with(".cfg")
+        || lower.ends_with(".conf") { return "config" }
+    if lower.ends_with(".diff") || lower.ends_with(".patch") { return "diff" }
+    return "plain"
+}
+
+/// Split `text` into lines (LF-terminated; a trailing newline yields no extra
+/// empty line). Owned lines — the lexer borrows each line for its duration.
+pub fn code_split_lines(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if bytes[i] == 10u8 {
+            let seg = text[start..i]
+            out.push(seg.clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let seg = text[start..n]
+        out.push(seg.clone())
+    }
+    return out
+}
+
+/// Highlight `text` as `lang`: one lexer over all lines, per-line spans turned
+/// into owned segments (gaps between spans stay `.Plain`), adjacent same-tone
+/// runs merged. Total bytes out == total bytes in, per line.
+pub fn code_render(text: str, lang: str) -> Vec<CodeLine> {
+    let lexer = syntax.start(lang)
+    let out = Vec.new<CodeLine>()
+    let lines = code_split_lines(text)
+    let n = lines.len()
+    for i in 0..n {
+        let line = lines[i]
+        let spans = Vec.new<syntax.Span>()
+        syntax.lex_line(mut lexer, line, mut spans)
+        out.push(code_build_line(line, spans))
+    }
+    return out
+}
+
+/// Turn one line + its lexed spans into segments: uncovered gaps are Plain,
+/// span order is respected, then same-tone neighbours merge.
+priv fn code_build_line(line: str, spans: Vec<syntax.Span>) -> CodeLine {
+    let segs = Vec.new<CodeSeg>()
+    let n = line.len()
+    let pos = 0u64
+    let k = spans.len()
+    for i in 0..k {
+        let span = spans[i]
+        let start = if span.start > pos { span.start } else { pos }
+        let end = if span.end > n { n } else { span.end }
+        if end <= start { continue }
+        if start > pos {
+            let gap = line[pos..start]
+            segs.push(CodeSeg { text: gap.clone(), tone: .Plain })
+        }
+        let piece = line[start..end]
+        segs.push(CodeSeg { text: piece.clone(), tone: span.tone })
+        pos = end
+        if pos >= n { break }
+    }
+    if pos < n {
+        let tail = line[pos..n]
+        segs.push(CodeSeg { text: tail.clone(), tone: .Plain })
+    }
+    return CodeLine { segs: code_merge_segs(segs) }
+}
+
+/// Merge adjacent same-tone segments (the renderer draws one text node per
+/// segment, so merging keeps node count proportional to tokens, not spans).
+priv fn code_merge_segs(segs: Vec<CodeSeg>) -> Vec<CodeSeg> {
+    let out = Vec.with_capacity<CodeSeg>(segs.len())
+    let k = segs.len()
+    for i in 0..k {
+        let seg = segs[i]
+        let j = out.len()
+        if j > 0u64 && out[j - 1u64].tone == seg.tone {
+            let prev = out[j - 1u64].text.clone()
+            let merged = std.text.with_capacity(prev.len() + seg.text.len())
+            std.text.push(mut merged, prev)
+            std.text.push(mut merged, seg.text.clone())
+            let _ = try { out.set(j - 1u64, CodeSeg { text: merged, tone: seg.tone })? } catch { std.NotFound => () }
+        } else {
+            out.push(CodeSeg { text: seg.text.clone(), tone: seg.tone })
+        }
+    }
+    return out
+}
+
+/// Total rendered length of one line (sum of segment bytes) — the invariant
+/// tests use to prove the projection loses nothing.
+pub fn code_line_len(line: view CodeLine) -> u64 {
+    let total = 0u64
+    let k = line.segs.len()
+    for i in 0..k {
+        total += line.segs[i].text.len()
+    }
+    return total
+}

@@ -1,7 +1,10 @@
-/// Inkfish Mac workbench — the L1 slice (INKFISH_LIVE_WORKBENCH.md §5): three real
-/// modes (Notes / Live / Scratch) over ONE shared document registry, per-mode tab
-/// groups, a command palette, real Open / Save / Save As, and a mode switch that
-/// preserves every layout. One native window.
+/// Inkfish Mac workbench — the L1–L3 slice (INKFISH_LIVE_WORKBENCH.md §5): three
+/// real modes (Notes / Live / Scratch) over ONE shared document registry,
+/// per-mode tab groups, a command palette, real Open / Save / Save As, a mode
+/// switch that preserves every layout, the L2 vault rail + Markdown preview +
+/// autosave, and the L3 Live workspace (explorer + recents + search, syntax-
+/// highlighted code projection, and the embedded `ui.terminal` bottom panel).
+/// One native window.
 ///
 /// The app is the editor's SOLE writer: the L0 editor-spike verdict (EDITOR_SPIKE.md)
 /// established that `ui.SharedDocument` commits only through `Scene.edit_document` /
@@ -25,6 +28,37 @@ priv const CAP: u64 = 256u64
 priv const PANEL_BUF: u64 = 2048u64
 
 priv const WELCOME: str = "Welcome to Inkfish\n\nThis is a Scratch buffer — no path, nothing saved implicitly.\n\n- Cmd+O opens a file, Cmd+Shift+S saves it under a new name.\n- Cmd+1 / Cmd+2 / Cmd+3 switch Notes / Live / Scratch; tabs and dirty text survive.\n- Type here: every keystroke commits to the shared document (one undo stack).\n"
+
+// ---------------------------------------------------------------------------
+// L3: the terminal panel (geometry + host state)
+// ---------------------------------------------------------------------------
+
+/// The bottom panel's total height (header + pane body), in points. The panel
+/// sits above the status bar; click-focus routing uses these constants with the
+/// tracked window size (the engine exposes no node-rect query at 0.0.26).
+priv const PANEL_H: f32 = 240.0
+priv const PANEL_HEAD_H: f32 = 26.0
+priv const STATUS_H: f32 = 30.0
+
+/// Height of the pane BODY (what the PTY grid fills) — the header is chrome.
+priv fn term_panel_body_h() -> f32 {
+    return PANEL_H - PANEL_HEAD_H
+}
+
+/// One terminal session's app-side state: the pane (VT state + published
+/// snapshot), the input tracker (double-click/scalar pairing), focus and EOF.
+/// The PTY itself is LINEAR (`Pty.guard`) and so lives OUTSIDE `AppState` —
+/// every terminal function threads a `pty_slot` alongside `s`. `ui.terminal`
+/// keeps the pane pure — the app pumps it (poll → feed → actions → PTY).
+struct TermHost {
+    pane: ui.terminal.PaneState
+    tracker: ui.terminal.InputTracker
+    /// Does the terminal own the keyboard? Set by clicking the panel rect;
+    /// cleared by clicking outside it.
+    focused: bool
+    /// The child exited (scrollback stays — the session is kept until closed).
+    eof: bool
+}
 
 // ---------------------------------------------------------------------------
 // Messages
@@ -66,6 +100,16 @@ enum Msg {
     RenameActive
     CaptureDaily
     CaptureInbox
+    // L3: workspace explorer, recents, terminal.
+    WorkspaceOpenFile { rel: str }
+    WorkspaceRefresh
+    WsSearchToggle
+    WsSearchChanged { change: ui.FieldChange }
+    WsSearchHitOpen { ix: u64 }
+    OpenRecent { ix: u64 }
+    TermNew
+    TermKill
+    TermToggle
     Noop
 }
 
@@ -113,6 +157,22 @@ struct AppState {
     active_text: str
     /// Throttle for the external-edit check (wall-clock ms).
     last_ext_check_ms: u64
+    /// L3: the workspace root's tree cache (rebuilt on folder open/refresh —
+    /// the Live rail's explorer; dot-DIRs skipped, dot-FILES like `.env` shown).
+    ws_nodes: Vec<inkfish_core.WorkspaceNode>
+    /// L3: workspace search (its own field + hits over the workspace corpus).
+    ws_search_field: ui.TextField
+    ws_search_query: str
+    ws_search_hits: Vec<inkfish_core.SearchHit>
+    ws_search_open: bool
+    /// L3: the terminal session (None until an explicit New Terminal in a
+    /// trusted workspace). Survives mode switches and panel hide by construction:
+    /// the state lives here, drawing is a projection of it.
+    term: Option<TermHost>
+    /// Tracked window size (points) — the terminal's click-focus rect and its
+    /// grid sizing both derive from it (EV_RESIZE keeps it current).
+    win_w: f32
+    win_h: f32
 }
 
 pub fn AppState.new(host: u64) -> AppState {
@@ -142,6 +202,14 @@ pub fn AppState.new(host: u64) -> AppState {
         saver: inkfish_core.AutoSaver.new()
         active_text: ""
         last_ext_check_ms: 0u64
+        ws_nodes: Vec.new<inkfish_core.WorkspaceNode>()
+        ws_search_field: ui.TextField {}
+        ws_search_query: ""
+        ws_search_hits: Vec.new<inkfish_core.SearchHit>()
+        ws_search_open: false
+        term: Option.None
+        win_w: 1180.0
+        win_h: 760.0
     }
     // Seed one scratch buffer so the window opens with real content to edit.
     let id = s.reg.open_scratch(WELCOME.clone())
@@ -820,10 +888,317 @@ priv fn flush_autosave_quit(mut s: AppState) needs { std.sys.Fs } {
 }
 
 // ---------------------------------------------------------------------------
+// L3: workspace explorer, recents and the terminal
+// ---------------------------------------------------------------------------
+
+/// Rebuild the workspace tree cache from the session root ("" clears it).
+priv fn workspace_refresh(mut s: AppState) needs { std.sys.Fs } {
+    if s.session.workspace.is_empty() {
+        s.ws_nodes = Vec.new<inkfish_core.WorkspaceNode>()
+        return
+    }
+    s.ws_nodes = inkfish_core.workspace_scan(s.session.workspace)
+}
+
+/// Recompute workspace search hits over the corpus (capped; pure core scan).
+/// `.env` and every text file are in the corpus — the vault manifest stays
+/// Markdown-only, so nothing here syncs or indexes the workspace persistently.
+priv fn ws_search_refresh(mut s: AppState) needs { std.sys.Fs } {
+    s.ws_search_hits = Vec.new<inkfish_core.SearchHit>()
+    if s.session.workspace.is_empty() || s.ws_search_query.len() == 0u64 { return }
+    let corpus = inkfish_core.workspace_corpus(s.session.workspace)
+    s.ws_search_hits = inkfish_core.search_docs(corpus, s.ws_search_query, 50u64)
+}
+
+/// Make `root` the workspace: trust it, record it in recents (persisted to the
+/// recents file), scan its tree, and repoint the file panels there.
+priv fn set_workspace_root(mut s: AppState, root: str) needs { std.sys.Fs, std.sys.Env } {
+    s.session.workspace = root.clone()
+    s.session.trust(root.clone())
+    s.session.recent_roots = inkfish_core.push_recent(s.session.recent_roots, root.clone())
+    let rp = inkfish_core.recents_path()
+    let _ = inkfish_core.recents_save(rp, s.session.recent_roots)
+    workspace_refresh(mut s)
+    s.panel_dir = s.session.workspace.clone()
+    s.status = "Workspace: ${root} (${s.ws_nodes.len()} entries)"
+}
+
+priv fn open_workspace_folder(mut s: AppState) needs { Panels, std.sys.Fs, std.sys.Env } {
+    let picked = panel_open_folder(s.panel_dir)
+    if picked.is_empty() { return }
+    set_workspace_root(mut s, picked)
+}
+
+priv fn open_recent(mut s: AppState, ix: u64) needs { std.sys.Fs, std.sys.Env } {
+    if ix >= s.session.recent_roots.len() { return }
+    let root = s.session.recent_roots[ix].clone()
+    set_workspace_root(mut s, root)
+}
+
+/// Spawn the session's PTY — the ONLY way one starts (explicit launch in a
+/// trusted workspace; the command layer enforces both). The pane starts sized
+/// to the panel body at the tracked window width; EV_RESIZE keeps it in sync.
+/// The (linear) PTY lands in `pty_slot`, the caller's side of the boundary.
+priv fn term_spawn(mut s: AppState, mut pty_slot: Option<ui.terminal.LocalSession>,
+    program: str, args: [str], cwd: str) needs { pty.PtySys, std.os.Libc } {
+    let metrics = ui.terminal.CellMetrics.default_mono()
+    let size = metrics.grid_for(s.win_w, term_panel_body_h())
+    let pane = ui.terminal.PaneState.new(size.rows, size.cols, ui.terminal.ThemeKind.Dark)
+    let spawned: Option<ui.terminal.LocalSession> = try {
+        Option.Some(ui.terminal.LocalSession.spawn(program, args, cwd, size)?)
+    } catch { std.sys.IoError => Option.None }
+    match move spawned {
+        .Some(p) => {
+            term_store(mut pty_slot, move p)
+            let th = TermHost {
+                pane
+                tracker: ui.terminal.InputTracker.new()
+                focused: false
+                eof: false
+            }
+            s.term = .Some(th)
+            s.session.live.panel_open = true
+            s.status = "Terminal: ${program} in ${cwd}"
+        }
+        .None => {
+            s.status = "Terminal launch failed (${program})."
+        }
+    }
+}
+
+/// The New Terminal command: shell lookup + trust gate, then the spawn.
+priv fn term_new_cmd(mut s: AppState, mut pty_slot: Option<ui.terminal.LocalSession>) needs {
+    pty.PtySys, std.os.Libc, std.sys.Env
+} {
+    if s.session.workspace.is_empty() {
+        s.status = "Terminal needs a workspace — open a folder first (Cmd+Shift+K)."
+        return
+    }
+    let cwd = s.session.workspace.clone()
+    if !inkfish_core.term_launch_allowed(s.session.trusted_roots, cwd) {
+        s.status = "Workspace not trusted — reopen the folder (Cmd+Shift+K)."
+        return
+    }
+    let prog = inkfish_core.shell_program()
+    let noargs = Vec.new<str>()
+    term_spawn(mut s, mut pty_slot, prog, noargs.view_of(), cwd)
+}
+
+/// Apply pane actions: bytes to the PTY, grid resizes to the PTY. (Copy/link/
+/// paste requests are L3 gaps — no clipboard surface is wired yet.)
+priv fn term_drain(mut th: TermHost, mut pt: ui.terminal.LocalSession,
+    mut actions: Vec<ui.terminal.PaneAction>) needs { pty.PtySys, std.os.Libc } {
+    let an = actions.len()
+    for i in 0..an {
+        let act = actions[i]
+        if act is .SendBytes(b) {
+            let data: [u8] = b.view_of()
+            let _ = pt.send(data) catch { std.sys.IoError => 0u64 }
+        } else if act is .ResizePty { size } {
+            let _ = pt.resize(size, .None) catch { std.sys.IoError => () }
+        } else {
+            // Bell / CopyText / OpenLink / RequestPaste / title+cwd changes:
+            // recorded by the pane, no surface yet at L3.
+            ()
+        }
+    }
+}
+
+/// Put a session back into the caller's slot. The slot is always empty in
+/// practice (every caller replaced it first); the old value is match-consumed
+/// anyway — the linear contract wants every value consumed exactly once.
+priv fn term_store(mut pty_slot: Option<ui.terminal.LocalSession>,
+    move pt: ui.terminal.LocalSession) needs { pty.PtySys, std.os.Libc } {
+    let old = std.mem.replace(mut pty_slot, move .Some(pt))
+    match move old {
+        .Some(o) => { let _ = ui.terminal.LocalSession.kill_and_close(move o) }
+        .None => ()
+    }
+}
+
+/// One pump iteration: read whatever the PTY has (non-blocking), feed the pane,
+/// run the pane's clock (cursor blink), drain actions back into the PTY, and
+/// publish the snapshot `view_pane` renders. Returns true when the scene owes a
+/// redraw. EOF keeps the session — the scrollback survives until it is closed.
+priv fn term_pump(mut s: AppState, mut pty_slot: Option<ui.terminal.LocalSession>) -> bool needs {
+    pty.PtySys, std.os.Libc, std.sys.Clock
+} {
+    if s.term is .None { return false }
+    let prev = std.mem.replace(mut s.term, Option.None)
+    let ps = std.mem.replace(mut pty_slot, Option.None)
+    let redraw = false
+    match move prev {
+        .Some(th) => {
+            match move ps {
+                .Some(pt) => {
+                    let now = std.time.wall_ns().to_u64()
+                    let actions = Vec.new<ui.terminal.PaneAction>()
+                    let buf = std.bytes.Bytes.new()
+                    let pr = pt.poll_read(mut buf) catch { std.sys.IoError => ui.terminal.PollRead.Pending }
+                    let data: [u8] = buf.view_of()
+                    let fed = data.len() > 0u64
+                    if fed {
+                        th.pane.feed(data, now, mut actions)
+                    }
+                    if pr is .Eof { th.eof = true }
+                    th.pane.tick(now, mut actions)
+                    term_drain(mut th, mut pt, mut actions)
+                    th.pane.flush_snapshot()
+                    term_store(mut pty_slot, move pt)
+                    redraw = fed || actions.len() > 0u64
+                }
+                .None => ()
+            }
+            s.term = .Some(th)
+        }
+        .None => {
+            match move ps {
+                .Some(pt) => { term_store(mut pty_slot, move pt) }
+                .None => ()
+            }
+        }
+    }
+    return redraw
+}
+
+/// Close the session explicitly: the PTY child is signalled and reaped, and the
+/// pane (with its scrollback) goes with it. Also the quit path — the caller
+/// MOVES its slot in, so the linear value is consumed exactly once here.
+priv fn term_kill(mut s: AppState, move pty_slot: Option<ui.terminal.LocalSession>) needs {
+    pty.PtySys, std.os.Libc
+} {
+    let had = s.term is .Some(_)
+    s.term = Option.None
+    match move pty_slot {
+        .Some(pt) => { let _ = ui.terminal.LocalSession.kill_and_close(move pt) }
+        .None => ()
+    }
+    if had { s.status = "Terminal closed." }
+}
+
+/// Route one host event through the terminal. `.Some(true)` = consumed (skip
+/// `route_event`); `.Some(false)` = handled, still route; `.None` = the
+/// terminal ignored it. Focus lives on the panel rect (tracked window size +
+/// the PANEL constants): a click inside focuses the pane; a click outside
+/// defocuses it AND routes (rail/tree clicks keep working while the pane owns
+/// the keyboard). While focused, every event goes through
+/// `translate_host_event` → `handle_input` → actions → PTY.
+priv fn term_route(mut s: AppState, mut pty_slot: Option<ui.terminal.LocalSession>,
+    sh: ui.Window, ev: ui.engine.HostEvent) -> Option<bool> needs {
+    pty.PtySys, std.os.Libc, std.sys.Clock, ui.WindowHost
+} {
+    if s.term is .None { return .None }
+    let now = std.time.wall_ns().to_u64()
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    if ev.kind == ui.engine.EV_DOWN {
+        let panel_top = s.win_h - STATUS_H - PANEL_H
+        let panel_bot = s.win_h - STATUS_H
+        let inside = x >= 0.0 && x <= s.win_w && y >= panel_top && y <= panel_bot
+        if !inside {
+            // Click outside: defocus (the pane keeps its session), and keep
+            // routing so rail/tree clicks still work while it owns the keys.
+            let prev = std.mem.replace(mut s.term, Option.None)
+            let was = false
+            match move prev {
+                .Some(th) => {
+                    was = th.focused
+                    th.focused = false
+                    if was {
+                        let actions = Vec.new<ui.terminal.PaneAction>()
+                        th.pane.handle_input(.Focus(false), now, mut actions)
+                    }
+                    s.term = .Some(th)
+                }
+                .None => ()
+            }
+            if was { return .Some(false) }
+            return .None
+        }
+    }
+    if ev.kind == ui.engine.EV_RESIZE {
+        // The pane follows the panel rect (the window resize is routed normally).
+        let prev = std.mem.replace(mut s.term, Option.None)
+        let ps = std.mem.replace(mut pty_slot, Option.None)
+        match move prev {
+            .Some(th) => {
+                match move ps {
+                    .Some(pt) => {
+                        let actions = Vec.new<ui.terminal.PaneAction>()
+                        th.pane.handle_input(.Resize { width_pt: s.win_w, height_pt: term_panel_body_h() }, now, mut actions)
+                        term_drain(mut th, mut pt, mut actions)
+                        th.pane.flush_snapshot()
+                        term_store(mut pty_slot, move pt)
+                    }
+                    .None => ()
+                }
+                s.term = .Some(th)
+            }
+            .None => {
+                match move ps {
+                    .Some(pt) => { term_store(mut pty_slot, move pt) }
+                    .None => ()
+                }
+            }
+        }
+        return .Some(false)
+    }
+    // Only the focused terminal owns the remaining events.
+    let focused = false
+    if s.term is .Some(t) {
+        if t.focused { focused = true }
+    }
+    if !focused { return .None }
+    let metrics = ui.terminal.CellMetrics.default_mono()
+    let size = metrics.grid_for(s.win_w, term_panel_body_h())
+    let ime_buf = [0u8; 256]
+    let ime_text = if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
+        let n = sh.ime_preedit(mut ime_buf)
+        std.text.from_utf8_lossy(ime_buf[0..n])
+    } else { "" }
+    let ctx = ui.terminal.InputContext {}
+    let prev = std.mem.replace(mut s.term, Option.None)
+    let ps = std.mem.replace(mut pty_slot, Option.None)
+    match move prev {
+        .Some(th) => {
+            let input = ui.terminal.translate_host_event(ev, metrics, size, x, y, ctx, ime_text, mut th.tracker)
+            match input {
+                .Some(pi) => {
+                    let actions = Vec.new<ui.terminal.PaneAction>()
+                    th.pane.handle_input(pi, now, mut actions)
+                    match move ps {
+                        .Some(pt) => { term_drain(mut th, mut pt, mut actions); term_store(mut pty_slot, move pt) }
+                        .None => ()
+                    }
+                    th.pane.flush_snapshot()
+                }
+                .None => {
+                    match move ps {
+                        .Some(pt) => { term_store(mut pty_slot, move pt) }
+                        .None => ()
+                    }
+                }
+            }
+            s.term = .Some(th)
+        }
+        .None => {
+            match move ps {
+                .Some(pt) => { term_store(mut pty_slot, move pt) }
+                .None => ()
+            }
+        }
+    }
+    return .Some(true)
+}
+
+// ---------------------------------------------------------------------------
 // Message handling (effects live here; `ui.App.on` only queues)
 // ---------------------------------------------------------------------------
 
-priv fn handle(mut s: AppState, move msg: Msg, mut scene: ui.Scene<Msg>) needs { Panels, std.sys.Fs, std.sys.Clock } {
+priv fn handle(mut s: AppState, move msg: Msg, mut scene: ui.Scene<Msg>,
+    mut pty_slot: Option<ui.terminal.LocalSession>) needs {
+    Panels, std.sys.Fs, std.sys.Clock, std.sys.Env, pty.PtySys, std.os.Libc
+} {
     match msg {
         .ModeNotes => s.session.mode = .Notes
         .ModeLive => s.session.mode = .Live
@@ -835,7 +1210,7 @@ priv fn handle(mut s: AppState, move msg: Msg, mut scene: ui.Scene<Msg>) needs {
         .ClosePalette => s.palette_open = false
         .PaletteRun { ix } => {
             s.palette_open = false
-            run_command(mut s, mut scene, ix)
+            run_command(mut s, mut scene, ix, mut pty_slot)
         }
         .SelectTab { doc } => {
             match s.session.mode {
@@ -871,15 +1246,7 @@ priv fn handle(mut s: AppState, move msg: Msg, mut scene: ui.Scene<Msg>) needs {
             activate_doc(mut s, id)
             s.status = "New scratch buffer."
         }
-        .OpenFolder => {
-            let picked = panel_open_folder(s.panel_dir)
-            if !picked.is_empty() {
-                s.session.workspace = picked.clone()
-                s.session.trust(picked)
-                s.status = "Workspace: ${picked}"
-                s.panel_dir = picked
-            }
-        }
+        .OpenFolder => open_workspace_folder(mut s)
         .TogglePreview => {
             match s.session.mode {
                 .Notes => s.session.notes.split_preview = !s.session.notes.split_preview
@@ -942,6 +1309,35 @@ priv fn handle(mut s: AppState, move msg: Msg, mut scene: ui.Scene<Msg>) needs {
         .RenameActive => rename_active(mut s),
         .CaptureDaily => capture_daily(mut s),
         .CaptureInbox => capture_inbox(mut s),
+        .WorkspaceOpenFile { rel } => {
+            if s.session.workspace.is_empty() { return }
+            let abs = std.path.join(s.session.workspace, rel)
+            open_path(mut s, abs)
+        }
+        .WorkspaceRefresh => {
+            workspace_refresh(mut s)
+            s.status = "Workspace refreshed."
+        }
+        .WsSearchToggle => s.ws_search_open = !s.ws_search_open,
+        .WsSearchChanged { change } => {
+            let _ = ui.TextField.apply_change(mut s.ws_search_field, change)
+            s.ws_search_query = s.ws_search_field.value.clone()
+            ws_search_refresh(mut s)
+        }
+        .WsSearchHitOpen { ix } => {
+            if ix < s.ws_search_hits.len() {
+                let rel = s.ws_search_hits[ix].rel.clone()
+                let abs = std.path.join(s.session.workspace, rel)
+                open_path(mut s, abs)
+            }
+        }
+        .OpenRecent { ix } => open_recent(mut s, ix),
+        .TermNew => term_new_cmd(mut s, mut pty_slot),
+        .TermKill => {
+            term_kill(mut s, move pty_slot)
+            pty_slot = Option.None
+        }
+        .TermToggle => s.session.live.panel_open = !s.session.live.panel_open,
         .Noop => ()
     }
 }
@@ -959,7 +1355,10 @@ priv fn active_scroll(s: AppState) -> f32 {
 }
 
 /// Run the palette command at `ix` (index into the mode's visible commands).
-priv fn run_command(mut s: AppState, mut scene: ui.Scene<Msg>, ix: u64) needs { Panels, std.sys.Fs, std.sys.Clock } {
+priv fn run_command(mut s: AppState, mut scene: ui.Scene<Msg>, ix: u64,
+    mut pty_slot: Option<ui.terminal.LocalSession>) needs {
+    Panels, std.sys.Fs, std.sys.Clock, std.sys.Env, pty.PtySys, std.os.Libc
+} {
     let visible = s.cmds.visible(s.session.mode)
     if ix >= visible.len() { return }
     let id = visible[ix].id
@@ -975,13 +1374,10 @@ priv fn run_command(mut s: AppState, mut scene: ui.Scene<Msg>, ix: u64) needs { 
         activate_doc(mut s, nid)
         s.status = "New scratch buffer."
     } else if id == "workspace.open_folder" {
-        let picked = panel_open_folder(s.panel_dir)
-        if !picked.is_empty() {
-            s.session.workspace = picked.clone()
-            s.session.trust(picked)
-            s.status = "Workspace: ${picked}"
-            s.panel_dir = picked
-        }
+        open_workspace_folder(mut s)
+    } else if id == "workspace.refresh" {
+        workspace_refresh(mut s)
+        s.status = "Workspace refreshed."
     } else if id == "mode.notes" {
         s.session.mode = .Notes
     } else if id == "mode.live" {
@@ -1004,6 +1400,13 @@ priv fn run_command(mut s: AppState, mut scene: ui.Scene<Msg>, ix: u64) needs { 
         capture_inbox(mut s)
     } else if id == "notes.search" {
         s.search_open = !s.search_open
+    } else if id == "terminal.new" {
+        term_new_cmd(mut s, mut pty_slot)
+    } else if id == "terminal.kill" {
+        term_kill(mut s, move pty_slot)
+        pty_slot = Option.None
+    } else if id == "terminal.toggle" {
+        s.session.live.panel_open = !s.session.live.panel_open
     } else if id == "tab.close" {
         let doc = active_doc(s)
         match s.session.mode {
@@ -1023,12 +1426,15 @@ priv fn run_command(mut s: AppState, mut scene: ui.Scene<Msg>, ix: u64) needs { 
     }
 }
 
-priv fn drain_route_msgs(mut s: AppState, mut scene: ui.Scene<Msg>) needs { Panels, std.sys.Fs, std.sys.Clock } {
+priv fn drain_route_msgs(mut s: AppState, mut scene: ui.Scene<Msg>,
+    mut pty_slot: Option<ui.terminal.LocalSession>) needs {
+    Panels, std.sys.Fs, std.sys.Clock, std.sys.Env, pty.PtySys, std.os.Libc
+} {
     let pending = s.route_msgs.clone()
     s.route_msgs = Vec.new<Msg>()
     let n = pending.len()
     for i in 0..n {
-        handle(mut s, pending[i].clone(), mut scene)
+        handle(mut s, pending[i].clone(), mut scene, mut pty_slot)
     }
     ensure_active_pane(mut s)
     ensure_preview_pane(mut s)
@@ -1080,6 +1486,8 @@ priv fn workbench_draw(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: '1' }, cmd, .ModeNotes)
         v.key(ui.KeyIn.Char { ch: '2' }, cmd, .ModeLive)
         v.key(ui.KeyIn.Char { ch: '3' }, cmd, .ModeScratch)
+        v.key(ui.KeyIn.Char { ch: 'k' }, cmd_shift, .OpenFolder)
+        v.key(ui.KeyIn.Char { ch: '`' }, ui.Mods { ctrl: true }, .TermNew)
 
         draw_topbar(s, mut v)
         v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -1089,6 +1497,11 @@ priv fn workbench_draw(s: AppState, mut v: ui.View<Msg>) {
                 draw_editor(s, mut v)
                 draw_preview(s, mut v)
             }
+        }
+        // L3: the terminal bottom panel — a projection of the session state;
+        // hiding it (panel_open) never touches the PTY or the scrollback.
+        if s.term is .Some(_) && s.session.live.panel_open {
+            draw_terminal_panel(s, mut v)
         }
         draw_status(s, mut v)
         draw_palette(s, mut v)
@@ -1112,6 +1525,9 @@ priv fn draw_rail(s: AppState, mut v: ui.View<Msg>) {
     v.col("rail", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill }) { mut v =>
         if s.session.mode is .Notes {
             draw_vault_rail(s, mut v)
+        }
+        if s.session.mode is .Live {
+            draw_workspace_rail(s, mut v)
         }
         fishkit_ui.section_label(mut v, "rail_head", "Open documents", t)
         let n = s.reg.records.len()
@@ -1182,6 +1598,77 @@ priv fn draw_vault_rail(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+/// The Live rail's workspace section: the folder tree (dirs as quiet labels,
+/// every file — `.env` included — as a clickable row), search over the
+/// workspace corpus, and the recent roots. The tree is a read model rebuilt on
+/// folder open / refresh — nothing here syncs or indexes the workspace.
+priv fn draw_workspace_rail(s: AppState, mut v: ui.View<Msg>) {
+    let t = theme()
+    v.col("ws_rail", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        fishkit_ui.section_label(mut v, "ws_head", "Workspace", t)
+        if s.session.workspace.is_empty() {
+            fishkit_ui.body_label(mut v, "ws_empty", "No workspace. Open Folder… (⌘⇧K)", t)
+        } else {
+            fishkit_ui.symbol_button(mut v, "ws_refresh", "arrow.clockwise", "Refresh workspace", .Muted, false, t, .WorkspaceRefresh)
+            let n = s.ws_nodes.len()
+            for i in 0..n {
+                let node = s.ws_nodes[i]
+                let label = std.text.concat(md_indent(node.depth), node.name)
+                if node.is_dir {
+                    fishkit_ui.body_label(mut v, "wdir_${i}", label, t)
+                } else {
+                    fishkit_ui.list_row(mut v, "wfile_${i}", "doc", label, "", false, false, false, t,
+                        .WorkspaceOpenFile { rel: node.rel.clone() })
+                }
+            }
+            if s.ws_search_open {
+                fishkit_ui.text_input(mut v, "ws_search_box", "Search workspace", s.ws_search_field, .Fill, .Compact, t,
+                    { move ch => .WsSearchChanged { change: ch } })
+                let hn = s.ws_search_hits.len()
+                if hn == 0u64 && s.ws_search_query.len() > 0u64 {
+                    fishkit_ui.body_label(mut v, "ws_search_empty", "No matches.", t)
+                }
+                for i in 0..hn {
+                    let hit = s.ws_search_hits[i]
+                    let label = fishkit_ui.truncate_label(std.text.concat("${hit.rel}: ", hit.snippet), 60u64)
+                    fishkit_ui.list_row(mut v, "wsh_${i}", "magnifyingglass", label, "", false, false, false, t,
+                        .WsSearchHitOpen { ix: i })
+                }
+            } else {
+                fishkit_ui.symbol_button(mut v, "ws_search_btn", "magnifyingglass", "Search workspace", .Muted, false, t, .WsSearchToggle)
+            }
+        }
+        let rn = s.session.recent_roots.len()
+        if rn > 0u64 {
+            fishkit_ui.section_label(mut v, "recent_head", "Recent", t)
+            for i in 0..rn {
+                let root = s.session.recent_roots[i]
+                let name = std.path.file_name(root) catch { std.NotFound => root }
+                fishkit_ui.list_row(mut v, "recent_${i}", "folder", name, "", false, false, false, t,
+                    .OpenRecent { ix: i })
+            }
+        }
+    }
+}
+
+/// The terminal bottom panel: a header (close/hide) over the `ui.terminal`
+/// pane rendering the published snapshot. The header buttons are the explicit
+/// session close and the panel hide — hiding keeps PTY + scrollback.
+priv fn draw_terminal_panel(s: AppState, mut v: ui.View<Msg>) {
+    let t = theme()
+    v.col("term_panel", ui.Box { w: .Fill, h: .Fixed { pt: PANEL_H } }) { mut v =>
+        v.row("term_head", ui.Box.row(6.0)) { mut v =>
+            fishkit_ui.body_label(mut v, "term_title", "Terminal", t)
+            v.spacer("term_spacer", .Fill, .Fixed { pt: 1.0 })
+            fishkit_ui.symbol_button(mut v, "term_kill", "x", "Close terminal session", .Muted, false, t, .TermKill)
+            fishkit_ui.symbol_button(mut v, "term_hide", "chevron.down", "Hide terminal panel", .Muted, false, t, .TermToggle)
+        }
+        if s.term is .Some(th) {
+            ui.terminal.view_pane(th.pane, mut v)
+        }
+    }
+}
+
 priv fn draw_tabstrip(s: AppState, mut v: ui.View<Msg>) {
     let t = theme()
     let layout = inkfish_core.SessionState.layout(s.session, s.session.mode)
@@ -1214,21 +1701,48 @@ priv fn draw_editor(s: AppState, mut v: ui.View<Msg>) {
     }
     let rec = s.reg.records[i]
     let title = doc_title(rec)
-    v.editor_in("doc", title, .Fill, .Fill, ui.Font.body(), s.reg.records[i].book, s.active_pane)
+    let path = rec.identity.path
+    // L3: code files get the mono field style (the 0.0.26 editor takes ONE
+    // style per field — per-language mono now, inline ranges when the engine
+    // grows them). Markdown and unknown text keep the body font.
+    if path.len() > 0u64 && inkfish_core.code_lang_for(path) != "plain" {
+        let t = theme()
+        let p = fishkit_ui.palette(t)
+        let st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MONO), color: .Some(p.text) })
+        v.editor_in_styled("doc", title, .Fill, .Fill, st, s.reg.records[i].book, s.active_pane)
+    } else {
+        v.editor_in("doc", title, .Fill, .Fill, ui.Font.body(), s.reg.records[i].book, s.active_pane)
+    }
     v.on_input_masked(editor_mask(), { move ev => editor_input_reply(ev) })
 }
 
 /// The split preview. Notes mode renders the active book's Markdown (the
 /// display model over the SAME bytes the editor holds — headings, lists,
 /// tasks, quotes, fences, tables, links with click targets; unknown Markdown
-/// stays raw). Live/Scratch keep the second-`editor_in` code split: one buffer,
-/// two independent selection/scroll projections.
+/// stays raw). Live mode does the same for `.md` and renders a SYNTAX
+/// HIGHLIGHTED code projection for everything else (the `syntax` lexer over
+/// the same bytes; the 0.0.26 editor field carries one style, so inline
+/// highlighting waits for engine range styles). Scratch keeps the second
+/// `editor_in` split: one buffer, two independent selection/scroll projections.
 priv fn draw_preview(s: AppState, mut v: ui.View<Msg>) {
     let layout = inkfish_core.SessionState.layout(s.session, s.session.mode)
     if !layout.split_preview { return }
     if s.session.mode is .Notes {
         draw_markdown_preview(s, mut v)
         return
+    }
+    if s.session.mode is .Live {
+        let doc = active_doc(s)
+        let i = if doc != 0u64 { rec_index(s, doc) } else { std.u64.MAX }
+        if i != std.u64.MAX {
+            let path = s.reg.records[i].identity.path
+            if path.ends_with(".md") || path.ends_with(".markdown") {
+                draw_markdown_preview(s, mut v)
+            } else {
+                draw_code_preview(s, mut v)
+            }
+            return
+        }
     }
     let doc = active_doc(s)
     let i = if doc != 0u64 { rec_index(s, doc) } else { std.u64.MAX }
@@ -1238,6 +1752,59 @@ priv fn draw_preview(s: AppState, mut v: ui.View<Msg>) {
     let t = theme()
     fishkit_ui.section_label(mut v, "preview_head", "Preview — same buffer, own view", t)
     v.editor_in("preview", "Preview", .Fill, .Fill, ui.Font.body(), s.reg.records[i].book, s.preview_pane)
+}
+
+/// Map a syntax tone onto a palette style (registered per draw). The editor's
+/// own field styling is per-language mono (draw_editor); this styles the
+/// highlighted CODE projection — one text node per merged segment.
+priv fn code_seg_style(mut v: ui.View<Msg>, tone: syntax.Tone, theme: ui.tokens.Theme) -> ui.StyleId {
+    let p = fishkit_ui.palette(theme)
+    let mono = ui.Font.sized(12.0, ui.FACE_MONO)
+    match tone {
+        .Keyword => v.style(ui.Style { font: mono, color: .Some(ui.Color.from_rgb(0xc792eau32, 1.0)) })
+        .StringLit => v.style(ui.Style { font: mono, color: .Some(ui.Color.from_rgb(0x9ece6au32, 1.0)) })
+        .Comment => v.style(ui.Style { font: mono, color: .Some(p.subtle) })
+        .Number => v.style(ui.Style { font: mono, color: .Some(ui.Color.from_rgb(0xff9e64u32, 1.0)) })
+        .Type => v.style(ui.Style { font: mono, color: .Some(ui.Color.from_rgb(0x7dcfeeu32, 1.0)) })
+        .Function => v.style(ui.Style { font: mono, color: .Some(p.accent) })
+        .Constant => v.style(ui.Style { font: mono, color: .Some(ui.Color.from_rgb(0xff9e64u32, 1.0)) })
+        .Addition => v.style(ui.Style { font: mono, color: .Some(ui.Color.from_rgb(0x9ece6au32, 1.0)) })
+        .Deletion => v.style(ui.Style { font: mono, color: .Some(p.danger) })
+        .Info => v.style(ui.Style { font: mono, color: .Some(p.warn) })
+        .Parameter => v.style(ui.Style { font: mono, color: .Some(p.muted) })
+        .Operator => v.style(ui.Style { font: mono, color: .Some(p.muted) })
+        .Punctuation => v.style(ui.Style { font: mono, color: .Some(p.muted) })
+        _ => v.style(ui.Style { font: mono, color: .Some(p.text) })
+    }
+}
+
+/// The highlighted code projection: `syntax` over the active doc's committed
+/// bytes (`s.active_text`, refreshed every tick) — one row per source line,
+/// one styled text node per merged segment. Same one-revision contract as the
+/// Markdown preview: the projection lags the editor by one frame while typing.
+priv fn draw_code_preview(s: AppState, mut v: ui.View<Msg>) {
+    let t = theme()
+    let doc = active_doc(s)
+    let i = if doc != 0u64 { rec_index(s, doc) } else { std.u64.MAX }
+    let lang = if i != std.u64.MAX { inkfish_core.code_lang_for(s.reg.records[i].identity.path) } else { "plain" }
+    v.col("preview", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        fishkit_ui.section_label(mut v, "preview_head", "Preview — highlighted (${lang})", t)
+        v.scroll("preview_body", ui.Box.fill()) { mut v =>
+            let lines = inkfish_core.code_render(s.active_text, lang)
+            let n = lines.len()
+            for li in 0..n {
+                let line = lines[li]
+                v.row("pl_${li}", ui.Box.row(0.0)) { mut v =>
+                    let m = line.segs.len()
+                    for j in 0..m {
+                        let seg = line.segs[j]
+                        let st = code_seg_style(mut v, seg.tone, t)
+                        v.text("ps_${li}_${j}", seg.text, st)
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Map a segment style onto a palette style (registered per draw).
@@ -1335,7 +1902,7 @@ priv fn draw_palette(s: AppState, mut v: ui.View<Msg>) {
 // ---------------------------------------------------------------------------
 
 pub fn main() -> u8 fails { std.NotFound } {
-    provide { ui.WindowHost, Panels, std.sys.Host } {
+    provide { ui.WindowHost, Panels, std.sys.Host, pty.PtySys, std.os.Libc } {
         let vw = 1180.0f32
         let vh = 760.0f32
         let sh = ui.Window.open(vw, vh, "Inkfish", theme(), .Standard { tabbed: false })
@@ -1354,6 +1921,19 @@ pub fn main() -> u8 fails { std.NotFound } {
             }
         }
         vault_refresh(mut s)
+        // L3: INKFISH_WORKSPACE seeds the Live workspace (same dev-profile
+        // convention as the vault); recents load from the recents file.
+        let env_ws = std.sys.Env.var("INKFISH_WORKSPACE")
+        if env_ws is .Some(v) {
+            if !v.is_empty() {
+                s.session.workspace = v.clone()
+                s.session.trust(v.clone())
+                s.panel_dir = v.clone()
+            }
+        }
+        let rp = inkfish_core.recents_path()
+        s.session.recent_roots = inkfish_core.recents_load(rp)
+        workspace_refresh(mut s)
         ensure_active_pane(mut s)
         let scene = ui.Scene.open_in<Msg>(WIN, CAP, vw, vh)
 
@@ -1363,26 +1943,46 @@ pub fn main() -> u8 fails { std.NotFound } {
 
         let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
         let evs: [ui.engine.HostEvent; 32] = [empty_ev; 32]
+        // The terminal's PTY is linear — it lives here, beside the loop, and
+        // every terminal function threads it alongside the app state.
+        let pty_slot: Option<ui.terminal.LocalSession> = Option.None
         loop {
             if scene.quit || !sh.is_open() { break }
             let n = sh.poll_window(16u64, mut evs, mut scene, ui.OutlineText {})
             let alive = true
             for i in 0..n {
-                alive = sh.route_event(evs[i], mut scene, mut s)
+                let ev = evs[i]
+                if ev.kind == ui.engine.EV_RESIZE {
+                    let nw = ev.a.to_f32() / 16.0
+                    let nh = ev.b.to_f32() / 16.0
+                    if nw > 0.0f32 { s.win_w = nw }
+                    if nh > 0.0f32 { s.win_h = nh }
+                }
+                // L3: the focused terminal owns the event (before the scene
+                // routes it); everything else goes through the normal path.
+                let consumed = term_route(mut s, mut pty_slot, sh, ev)
+                if consumed is .Some(c) {
+                    if c { continue }
+                }
+                alive = sh.route_event(ev, mut scene, mut s)
                 if !alive { break }
             }
             if !alive { break }
-            drain_route_msgs(mut s, mut scene)
+            drain_route_msgs(mut s, mut scene, mut pty_slot)
             // L2 background tick: refresh the active text, run the autosave
             // debounce, check external edits. A changed state owes a redraw.
             if tick_l2(mut s, mut scene) { scene.invalidate() }
+            // L3 terminal pump: PTY output → pane → published snapshot.
+            if term_pump(mut s, mut pty_slot) { scene.invalidate() }
             let kind = scene.step_host_with(s, mut sh, workbench_draw)
             let active = scene.wants_frame()
             let _ = sh.present(mut scene, kind, active)
         }
         // Flush-on-quit: the pending autosave text lands before the window
-        // closes (the oracle's "no unsaved state at quit").
+        // closes (the oracle's "no unsaved state at quit"). The terminal
+        // session is closed explicitly — its child dies with the PTY.
         flush_autosave_quit(mut s)
+        term_kill(mut s, move pty_slot)
         sh.close()
         return 0u8
     }

@@ -1,0 +1,29 @@
+/// L3 terminal policy tests: the shell lookup and the launch trust gate.
+namespace inkfish_core
+
+test "shell_program reads SHELL and falls back when unset or empty" {
+    let m = std.sys.EnvMap.from([("SHELL", "/bin/mysh")]) catch {
+        std.Malformed => std.sys.EnvMap.empty()
+    }
+    provide { std.sys.Env.Fixed(move m) } {
+        assert shell_program() == "/bin/mysh"
+    }
+    let m2 = std.sys.EnvMap.from([("SHELL", "")]) catch {
+        std.Malformed => std.sys.EnvMap.empty()
+    }
+    provide { std.sys.Env.Fixed(move m2) } {
+        assert shell_program() == TERM_FALLBACK_SHELL
+    }
+}
+
+test "term_launch_allowed gates on trusted roots" {
+    let roots = Vec.new<str>()
+    roots.push("/w")
+    // The root itself and anything under it launch; elsewhere and nowhere do not.
+    assert term_launch_allowed(roots, "/w")
+    assert term_launch_allowed(roots, "/w/src")
+    assert !term_launch_allowed(roots, "/other")
+    assert !term_launch_allowed(roots, "")
+    let none = Vec.new<str>()
+    assert !term_launch_allowed(none, "/w")
+}

@@ -3,7 +3,16 @@
 /// mode rail, tab strip, shared-document editor and status line all declare, and
 /// the editor field — bound through the registry's book and the computed key path
 /// `root/body/editor_slot/doc` — carries the seeded scratch text.
+/// L3 app tests: standalone files, the Live workspace rail, the code preview,
+/// the terminal. Same headless-scene harness as the L1/L2 tests.
 namespace inkfish_mac
+
+priv fn rels_has(rels: Vec<str>, want: str) -> bool {
+    for r in rels {
+        if r == want { return true }
+    }
+    return false
+}
 
 /// The `input_with` update callback for tests: mirrors `ui.App.on` (queue, apply
 /// later) so a driven keystroke lands in `route_msgs` exactly as in the live loop.
@@ -13,7 +22,7 @@ priv fn app_on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
 }
 
 test "focused editor input becomes editor messages" {
-    provide { Panels, std.sys.MemFs, std.sys.Clock.Test } {
+    provide { Panels, std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemEnv, pty.PtySys, std.os.Libc } {
         let s = AppState.new(0u64)
         ensure_active_pane(mut s)
         let w = ui.Scene.open_in<Msg>(WIN, CAP, 1180.0, 760.0)
@@ -40,8 +49,10 @@ test "focused editor input becomes editor messages" {
         assert saw_backspace
         assert saw_move
         // And the queued messages commit through the writer path.
-        drain_route_msgs(mut s, mut w)
+        let pty_slot: Option<ui.terminal.LocalSession> = Option.None
+        drain_route_msgs(mut s, mut w, mut pty_slot)
         assert inkfish_core.DocumentRegistry.is_dirty(s.reg, s.session.notes.active)
+        term_kill(mut s, move pty_slot)
     }
 }
 
@@ -203,7 +214,7 @@ test "external edits reload a clean buffer; a dirty one conflicts and autosaves 
 }
 
 test "the vault tree, search and daily capture drive the Notes rail" {
-    provide { Panels, std.sys.MemFs, std.sys.Clock.Test } {
+    provide { Panels, std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemEnv, pty.PtySys, std.os.Libc } {
         let _ = inkfish_core.write_file_atomic("/v/notes/alpha.md", "# Alpha\n\nfindme here\n")
         let _ = inkfish_core.write_file_atomic("/v/notes/beta.md", "# Beta\n")
         let _ = inkfish_core.write_file_atomic("/v/.obsidian/x.json", "{}")
@@ -248,5 +259,211 @@ test "the vault tree, search and daily capture drive the Notes rail" {
             }
         }
         assert saw_row
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L3: standalone files, the Live workspace rail, the code preview, terminal
+// ---------------------------------------------------------------------------
+
+test "standalone .md/.blood/.env/.txt files open without a picker, clean on open" {
+    provide { Panels, std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemEnv, pty.PtySys, std.os.Libc } {
+        let _ = inkfish_core.write_file_atomic("/w/notes.md", "# N\n")
+        let _ = inkfish_core.write_file_atomic("/w/app.blood", "fn main() {}\n")
+        let _ = inkfish_core.write_file_atomic("/w/.env", "SECRET=1\n")
+        let _ = inkfish_core.write_file_atomic("/w/readme.txt", "plain\n")
+        let s = AppState.new(0u64)
+        // No project picker: open_path reads + registers + activates directly.
+        open_path(mut s, "/w/.env")
+        let env_doc = s.session.notes.active
+        assert env_doc != 0u64
+        assert !inkfish_core.DocumentRegistry.is_dirty(s.reg, env_doc)
+        let env_idx = s.reg.index_of(env_doc)
+        assert s.reg.records[env_idx].identity.path == "/w/.env"
+        open_path(mut s, "/w/app.blood")
+        let blood_doc = s.session.notes.active
+        assert !inkfish_core.DocumentRegistry.is_dirty(s.reg, blood_doc)
+        open_path(mut s, "/w/readme.txt")
+        assert !inkfish_core.DocumentRegistry.is_dirty(s.reg, s.session.notes.active)
+        open_path(mut s, "/w/notes.md")
+        assert !inkfish_core.DocumentRegistry.is_dirty(s.reg, s.session.notes.active)
+        // And the opened .env bytes reach the rendered field.
+        ensure_active_pane(mut s)
+        let w = ui.Scene.open_in<Msg>(WIN, CAP, 1180.0, 760.0)
+        let sh = ui.Window.headless(theme())
+        let text = ui.OutlineText {}
+        open_path(mut s, "/w/.env")
+        ensure_active_pane(mut s)
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let rendered = read_field_text(w, editor_field())
+        assert rendered.contains("SECRET=1")
+    }
+}
+
+test "the Live rail: workspace tree (.env in, .git out), search, recents, manifest stays Markdown-only" {
+    let m = std.sys.EnvMap.from([("INKFISH_RECENTS", "/recents.txt")]) catch {
+        std.Malformed => std.sys.EnvMap.empty()
+    }
+    provide { Panels, std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Fixed(move m), pty.PtySys, std.os.Libc } {
+        let _ = inkfish_core.write_file_atomic("/w/.env", "SECRET=1\n")
+        let _ = inkfish_core.write_file_atomic("/w/main.blood", "fn main() {}\n")
+        let _ = inkfish_core.write_file_atomic("/w/src/app.blood", "fn app() {}\n")
+        let _ = inkfish_core.write_file_atomic("/w/.git/config", "[core]\n")
+        let _ = inkfish_core.write_file_atomic("/v/note.md", "# V\n")
+        let _ = inkfish_core.write_file_atomic("/v/.env", "VAULT=1\n")
+        let s = AppState.new(0u64)
+        // The vault side: .env is neither tree-shown nor manifested (Markdown only).
+        s.vault_root = "/v"
+        s.session.vault_roots.push("/v")
+        vault_refresh(mut s)
+        let vrels = Vec.new<str>()
+        for node in s.vault_nodes { vrels.push(node.rel.clone()) }
+        assert !rels_has(vrels, ".env")
+        let man = inkfish_core.vault_manifest("/v")
+        assert man.entries.len() == 1u64
+        assert man.entries[0].rel == "note.md"
+        // The workspace side: set_workspace_root trusts + recents + scans.
+        set_workspace_root(mut s, "/w")
+        assert s.session.is_trusted("/w")
+        let wrels = Vec.new<str>()
+        for node in s.ws_nodes { wrels.push(node.rel.clone()) }
+        assert rels_has(wrels, ".env")
+        assert rels_has(wrels, "src")
+        assert !rels_has(wrels, ".git")
+        // Recents: in memory AND on the recents file.
+        assert s.session.recent_roots.len() == 1u64
+        assert s.session.recent_roots[0] == "/w"
+        let back = inkfish_core.recents_load(inkfish_core.recents_path())
+        assert back.len() == 1u64
+        assert back[0] == "/w"
+        // Workspace search over the corpus finds .env.
+        s.ws_search_query = "SECRET"
+        ws_search_refresh(mut s)
+        assert s.ws_search_hits.len() == 1u64
+        assert s.ws_search_hits[0].rel == ".env"
+        // The rail declares the workspace tree rows (files are interactive).
+        s.session.mode = .Live
+        ensure_active_pane(mut s)
+        let w = ui.Scene.open_in<Msg>(WIN, CAP, 1180.0, 760.0)
+        let sh = ui.Window.headless(theme())
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let ws_rail = ui.key("root").child("body").child("rail").child("ws_rail")
+        let saw_row = false
+        for k in 0..s.ws_nodes.len() {
+            let node = s.ws_nodes[k]
+            if !node.is_dir && w.control(ws_rail.child("wfile_${k}")) is Option.Some(_) {
+                saw_row = true
+            }
+        }
+        assert saw_row
+        let recent_row = ui.key("root").child("body").child("rail").child("ws_rail").child("recent_0")
+        assert w.control(recent_row) is Option.Some(_)
+    }
+}
+
+test "the Live preview: .md renders Markdown, .blood renders highlighted code" {
+    provide { Panels, std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemEnv, pty.PtySys, std.os.Libc } {
+        let _ = inkfish_core.write_file_atomic("/w/app.blood", "fn main() {\n    let x = 1 // note\n}\n")
+        let _ = inkfish_core.write_file_atomic("/w/notes.md", "# Title\n\nbody [[x]]\n")
+        let s = AppState.new(0u64)
+        s.session.workspace = "/w"
+        s.session.trust("/w")
+        workspace_refresh(mut s)
+        // A .blood doc in Live: the code projection declares its highlighted
+        // header (and the core renders the tokens — covered in core tests).
+        // Mode FIRST, so the open activates in the Live tab group.
+        s.session.mode = .Live
+        s.session.live.split_preview = true
+        open_path(mut s, "/w/app.blood")
+        ensure_active_pane(mut s)
+        let w = ui.Scene.open_in<Msg>(WIN, CAP, 1180.0, 760.0)
+        let sh = ui.Window.headless(theme())
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        s.active_text = read_field_text(w, editor_field())
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let bytes: [u8] = w.slab.v.decl.bytes
+        let dump = std.text.from_utf8_lossy(bytes)
+        assert dump.contains("highlighted (blood)")
+        let code_lines = inkfish_core.code_render(s.active_text, "blood")
+        assert code_lines.len() == 3u64
+        // A .md doc in Live: the Markdown projection takes over instead.
+        open_path(mut s, "/w/notes.md")
+        ensure_active_pane(mut s)
+        s.active_text = "# Title\n\nbody [[x]]\n"
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let bytes2: [u8] = w.slab.v.decl.bytes
+        let dump2 = std.text.from_utf8_lossy(bytes2)
+        assert dump2.contains("rendered from the same buffer")
+        assert !dump2.contains("highlighted (blood)")
+    }
+}
+
+test "the terminal spawns, pumps, renders, survives mode switch + hide, and closes" {
+    provide { Panels, std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemEnv, pty.PtySys, std.os.Libc } {
+        let _ = inkfish_core.write_file_atomic("/w/x.blood", "fn main() {}\n")
+        let s = AppState.new(0u64)
+        s.session.workspace = "/w"
+        s.session.trust("/w")
+        workspace_refresh(mut s)
+        let pty_slot: Option<ui.terminal.LocalSession> = Option.None
+        let shargs = Vec.new<str>()
+        shargs.push("-c")
+        shargs.push("echo hello; sleep 30")
+        // Explicit launch in a trusted workspace: spawn + panel open.
+        term_spawn(mut s, mut pty_slot, "/bin/sh", shargs.view_of(), "/")
+        assert s.term is .Some(_)
+        assert s.session.live.panel_open
+        s.session.mode = .Live
+        ensure_active_pane(mut s)
+        let w = ui.Scene.open_in<Msg>(WIN, CAP, 1180.0, 760.0)
+        let sh = ui.Window.headless(theme())
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        // Pump until the child's output is fed (bounded — the PTY read is
+        // non-blocking, so this is a spin, not a sleep). Measured: the spawn
+        // already happened; this is time-to-first-output through the pump.
+        let timer = std.time.Timer.start()
+        let saw = false
+        let k = 0u64
+        while k < 4000u64 && !saw {
+            if term_pump(mut s, mut pty_slot) { saw = true }
+            k += 1u64
+        }
+        let pump_ms = std.time.Timer.elapsed_ms(timer)
+        let _ = dbg("terminal first output: ${pump_ms} ms after ${k} pump(s)")
+        assert saw
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let bytes: [u8] = w.slab.v.decl.bytes
+        let dump = std.text.from_utf8_lossy(bytes)
+        assert dump.contains("hello")
+        // Mode switch: the session (PTY + scrollback) survives — the panel is
+        // drawn from the session state, not from the mode.
+        s.session.mode = .Notes
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let bytes2: [u8] = w.slab.v.decl.bytes
+        assert std.text.from_utf8_lossy(bytes2).contains("hello")
+        // Hide: the panel stops drawing; the session is untouched.
+        s.session.live.panel_open = false
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let bytes3: [u8] = w.slab.v.decl.bytes
+        assert !std.text.from_utf8_lossy(bytes3).contains("hello")
+        // …and coming back shows the same scrollback.
+        s.session.live.panel_open = true
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
+        let bytes4: [u8] = w.slab.v.decl.bytes
+        assert std.text.from_utf8_lossy(bytes4).contains("hello")
+        // Explicit close: the PTY is signalled and reaped; the pane goes with it.
+        term_kill(mut s, move pty_slot)
+        assert s.term is .None
+        assert s.session.live.panel_open
+        let _ = w.step_with(s, mut sh, text, workbench_draw)
     }
 }

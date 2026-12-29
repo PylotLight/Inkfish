@@ -1,0 +1,184 @@
+/// The Live workspace explorer — design §2 "Workspace file service" and §5 L3
+/// ("Folder/standalone file explorer, recent local roots"). Unlike the vault
+/// tree (`vault.blood`), the explorer lists an arbitrary root's files as they
+/// are: dot-DIRs (`.git/`, `.obsidian/`) are skipped, dot-FILES (`.env`) are
+/// shown and openable ("Open arbitrary .md/.blood/.env/text file"), and the
+/// corpus feeds Live search — with no search cache inside the vault and no
+/// sync of workspace files (the manifest allowlist stays Markdown-only).
+///
+/// Recent roots are a small line-based file (one path per line); the app
+/// loads them at start and saves on every folder open.
+namespace inkfish_core
+
+pub struct WorkspaceNode {
+    /// Root-relative path.
+    pub rel: str
+    pub name: str
+    pub is_dir: bool
+    pub depth: u64
+}
+
+/// Hard cap on scanned nodes — a daily-driver tree, not a filesystem dump.
+pub const WORKSPACE_SCAN_CAP: u64 = 1000u64
+
+/// Corpus caps: search reads text files only, each up to `max_bytes`.
+pub const CORPUS_MAX_FILES: u64 = 400u64
+pub const CORPUS_MAX_BYTES: u64 = 256u64 * 1024u64
+
+/// Should the explorer show this entry? Dot-DIRs are skipped; dot-FILES are
+/// kept (`.env` is a daily driver). Symlinks behave as `Fs.list` reports.
+pub fn workspace_shown(name: str, is_dir: bool) -> bool {
+    if name.len() == 0u64 { return false }
+    let dot = std.text.byte(name, 0u64) == 0x2eu8
+    return !(dot && is_dir)
+}
+
+/// Scan a workspace root into a display-ordered tree (BFS, dirs first,
+/// case-insensitive name order — the same order as the vault tree).
+pub fn workspace_scan(root: str) -> Vec<WorkspaceNode> needs { std.sys.Fs } {
+    let out = Vec.with_capacity<WorkspaceNode>(64)
+    if root.is_empty() { return out }
+    let root_norm = std.path.normalize(root)
+    let frontier = Vec.with_capacity<(str, u64)>(16)
+    frontier.push((root_norm.clone(), 0u64))
+    let cursor = 0u64
+    while cursor < frontier.len() && out.len() < WORKSPACE_SCAN_CAP {
+        let dir = frontier[cursor].0.clone()
+        let depth = frontier[cursor].1
+        cursor += 1u64
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError => Vec.new<std.sys.DirEntry>() }
+        let parent_rel = if dir == root_norm { "" } else { relative_to(dir, root_norm) }
+        let shown = Vec.with_capacity<WorkspaceNode>(entries.len())
+        for e in entries {
+            if !workspace_shown(e.name, e.kind is .Dir) { continue }
+            let child_rel = if parent_rel.len() == 0u64 {
+                e.name.clone()
+            } else {
+                std.text.concat(std.text.concat(parent_rel, "/"), e.name)
+            }
+            shown.push(WorkspaceNode {
+                rel: child_rel
+                name: e.name.clone()
+                is_dir: e.kind is .Dir
+                depth: depth + 1u64
+            })
+            if e.kind is .Dir && out.len() + shown.len() < WORKSPACE_SCAN_CAP {
+                frontier.push((std.path.join(dir, e.name), depth + 1u64))
+            }
+        }
+        std.Vec.sort_by(mut shown, ws_node_order)
+        for node in move shown {
+            if out.len() >= WORKSPACE_SCAN_CAP { break }
+            out.push(node)
+        }
+    }
+    return out
+}
+
+priv fn ws_node_order(a: WorkspaceNode, b: WorkspaceNode) -> std.Ordering {
+    if a.is_dir != b.is_dir { return if a.is_dir { std.Ordering.Less } else { std.Ordering.Greater } }
+    return std.text.cmp(text_lower_ascii(a.name), text_lower_ascii(b.name))
+}
+
+/// The search corpus: every regular file under `root` (up to the caps) as
+/// `(rel, text)`. Binary/undecodable files contribute nothing (read_text
+/// fails); the caller's search is ci substring over these.
+pub fn workspace_corpus(root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let nodes = workspace_scan(root)
+    let n = nodes.len()
+    if n > CORPUS_MAX_FILES {
+        return corpus_fill(root, nodes, CORPUS_MAX_FILES)
+    }
+    return corpus_fill(root, nodes, n)
+}
+
+priv fn corpus_fill(root: str, nodes: Vec<WorkspaceNode>, limit: u64) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out = Vec.with_capacity<(str, str)>(64)
+    let read = 0u64
+    let total = 0u64
+    for node in nodes {
+        if node.is_dir { continue }
+        if read >= limit || total >= CORPUS_MAX_BYTES { break }
+        let abs = std.path.join(root, node.rel)
+        let sz = try { (std.sys.Fs.stat(abs)?).len } catch { std.sys.IoError => 0u64 }
+        if sz > CORPUS_MAX_BYTES { continue }
+        total += sz
+        read += 1u64
+        let text = std.sys.Fs.read_text(abs) catch {
+            std.sys.IoError => ""
+            std.Malformed => ""
+        }
+        out.push((node.rel.clone(), text))
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Recent roots
+// ---------------------------------------------------------------------------
+
+pub const RECENTS_CAP: u64 = 8u64
+
+/// Push `root` to the FRONT of `roots` (newest first), deduped
+/// (case-insensitive) and capped. Pure — returns the new list.
+pub fn push_recent(roots: Vec<str>, root: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(RECENTS_CAP + 1u64)
+    let canon = std.path.normalize(root)
+    let lower = text_lower_ascii(canon)
+    out.push(canon)
+    for r in roots {
+        if out.len() >= RECENTS_CAP { break }
+        if text_lower_ascii(std.path.normalize(r)) == lower { continue }
+        out.push(r.clone())
+    }
+    return out
+}
+
+/// The recents file path: `INKFISH_RECENTS` wins, else
+/// `$HOME/.config/inkfish-dev/recents.txt` (a dev profile — the release app
+/// gets its own). "" when neither resolves.
+pub fn recents_path() -> str needs { std.sys.Env } {
+    let env = std.sys.Env.var("INKFISH_RECENTS")
+    if env is .Some(e) {
+        let .Some(e2) = env else { return "" }
+        if !e2.is_empty() { return e2 }
+    }
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(h) {
+        let .Some(h2) = home else { return "" }
+        if !h2.is_empty() {
+            return std.path.join(std.path.join(h2, ".config"), std.path.join("inkfish-dev", "recents.txt"))
+        }
+    }
+    return ""
+}
+
+/// Load recents (one path per line, blanks ignored). Missing file → empty.
+pub fn recents_load(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    if path.is_empty() { return out }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError => ""
+        std.Malformed => ""
+    }
+    let lines = md_lines(text)
+    for li in 0..lines.len() {
+        if out.len() >= RECENTS_CAP { break }
+        let line = std.text.trim(md_line_text(text, lines[li]))
+        if line.len() == 0u64 { continue }
+        out.push(line)
+    }
+    return out
+}
+
+/// Save recents (one path per line). Best-effort: a failure leaves the old
+/// file (the caller's list stays authoritative in memory).
+pub fn recents_save(path: str, roots: Vec<str>) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let out = std.text.with_capacity(256)
+    for r in roots {
+        std.text.push(mut out, r)
+        std.text.push(mut out, "\n")
+    }
+    return write_file_atomic(path, out) is .Some(_)
+}

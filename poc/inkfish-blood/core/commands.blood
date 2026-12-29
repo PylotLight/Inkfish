@@ -115,6 +115,15 @@ pub fn cmd_rename_file() -> Command {
 pub fn cmd_capture_inbox() -> Command {
     Command { id: "notes.capture_inbox", title: "New Inbox Note", modes: MODE_ALL, shortcut: "" }
 }
+pub fn cmd_kill_terminal() -> Command {
+    Command { id: "terminal.kill", title: "Close Terminal", modes: MODE_LIVE, shortcut: "" }
+}
+pub fn cmd_toggle_terminal() -> Command {
+    Command { id: "terminal.toggle", title: "Toggle Terminal Panel", modes: MODE_LIVE, shortcut: "" }
+}
+pub fn cmd_workspace_refresh() -> Command {
+    Command { id: "workspace.refresh", title: "Refresh Workspace", modes: MODE_LIVE, shortcut: "" }
+}
 
 /// The default L1 command set, in palette order.
 pub fn CommandRegistry.default() -> CommandRegistry {
@@ -131,6 +140,9 @@ pub fn CommandRegistry.default() -> CommandRegistry {
     r.register(cmd_toggle_preview())
     r.register(cmd_search_vault())
     r.register(cmd_new_terminal())
+    r.register(cmd_kill_terminal())
+    r.register(cmd_toggle_terminal())
+    r.register(cmd_workspace_refresh())
     r.register(cmd_vault_open())
     r.register(cmd_rename_file())
     r.register(cmd_capture_inbox())

@@ -1,0 +1,123 @@
+/// L3 explorer tests: the workspace scan (dot-DIRs skipped, dot-FILES like
+/// `.env` shown, dirs first), the search corpus, and the recents
+/// (dedup/cap + the line-file round-trip). MemFs for I/O — no disk, no window.
+namespace inkfish_core
+
+priv fn seed_workspace() needs { std.sys.Fs } {
+    let _ = write_file_atomic("/w/.env", "SECRET=1\n")
+    let _ = write_file_atomic("/w/main.blood", "fn main() {}\n")
+    let _ = write_file_atomic("/w/src/app.blood", "fn app() {}\n")
+    let _ = write_file_atomic("/w/src/deep/util.blood", "fn util() {}\n")
+    let _ = write_file_atomic("/w/.git/config", "[core]\n")
+    let _ = write_file_atomic("/w/readme.txt", "hello corpus\n")
+}
+
+priv fn rels_of(nodes: Vec<WorkspaceNode>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for node in nodes {
+        out.push(node.rel.clone())
+    }
+    return out
+}
+
+priv fn corpus_has(corpus: Vec<(str, str)>, want_rel: str, want_text: str) -> bool {
+    for pair in corpus {
+        if pair.0 == want_rel && pair.1 == want_text { return true }
+    }
+    return false
+}
+
+priv fn digit_str(n: u64) -> str {
+    let out = std.text.with_capacity(1)
+    std.text.push_scalar(mut out, 48u32 + n.to_u32())
+    return out
+}
+
+test "workspace_scan shows dot-FILES (.env), skips dot-DIRs (.git), dirs first" {
+    provide { std.sys.MemFs } {
+        seed_workspace()
+        let nodes = workspace_scan("/w")
+        let rels = rels_of(nodes)
+        let dump = std.text.with_capacity(128)
+        for r in rels { std.text.push(mut dump, std.text.concat(r, "\n")) }
+        let _ = dbg("ws scan rels =\n${dump}")
+        assert rels_has(rels, ".env")
+        assert rels_has(rels, "main.blood")
+        assert rels_has(rels, "readme.txt")
+        assert rels_has(rels, "src")
+        assert rels_has(rels, "src/app.blood")
+        assert rels_has(rels, "src/deep/util.blood")
+        assert !rels_has(rels, ".git")
+        // Dirs sort before files at the same level.
+        let src_ix = std.u64.MAX
+        let env_ix = std.u64.MAX
+        for i in 0..rels.len() {
+            if rels[i] == "src" { src_ix = i }
+            if rels[i] == ".env" { env_ix = i }
+        }
+        assert src_ix < env_ix
+    }
+}
+
+test "workspace_corpus feeds search with every text file, .env included" {
+    provide { std.sys.MemFs } {
+        seed_workspace()
+        let corpus = workspace_corpus("/w")
+        assert corpus_has(corpus, ".env", "SECRET=1\n")
+        assert corpus_has(corpus, "main.blood", "fn main() {}\n")
+        assert corpus_has(corpus, "src/app.blood", "fn app() {}\n")
+        assert corpus_has(corpus, "readme.txt", "hello corpus\n")
+        // The hits the rail shows: ci substring search over the corpus.
+        let hits = search_docs(corpus, "secret", 50u64)
+        assert hits.len() == 1u64
+        assert hits[0].rel == ".env"
+    }
+}
+
+test "push_recent dedupes case-insensitively, newest first, capped at 8" {
+    let roots = Vec.new<str>()
+    roots = push_recent(roots, "/a")
+    roots = push_recent(roots, "/A") // ci duplicate — dropped
+    roots = push_recent(roots, "/b")
+    assert roots.len() == 2u64
+    assert roots[0] == "/b"
+    // The duplicate was dropped, and the surviving entry keeps its own case.
+    assert roots[1] == "/a" || roots[1] == "/A"
+    let many = Vec.new<str>()
+    let k = 0u64
+    while k < 10u64 {
+        many = push_recent(many, std.text.concat("/r", digit_str(k)))
+        k += 1u64
+    }
+    assert many.len() == RECENTS_CAP
+    assert many[0] == std.text.concat("/r", digit_str(9u64))
+}
+
+test "recents_save/load round-trip through the recents file" {
+    provide { std.sys.MemFs } {
+        let roots = Vec.new<str>()
+        roots = push_recent(roots, "/a")
+        roots = push_recent(roots, "/b")
+        assert recents_save("/recents.txt", roots)
+        let back = recents_load("/recents.txt")
+        assert back.len() == 2u64
+        assert back[0] == "/b"
+        assert back[1] == "/a"
+        // Missing file → empty; blank lines ignored.
+        let empty = recents_load("/nope.txt")
+        assert empty.len() == 0u64
+        let _ = write_file_atomic("/recents2.txt", "\n/x\n\n/y\n")
+        let two = recents_load("/recents2.txt")
+        assert two.len() == 2u64
+        assert two[0] == "/x"
+    }
+}
+
+test "recents_path honours INKFISH_RECENTS" {
+    let m = std.sys.EnvMap.from([("INKFISH_RECENTS", "/custom/recents.txt")]) catch {
+        std.Malformed => std.sys.EnvMap.empty()
+    }
+    provide { std.sys.Env.Fixed(move m) } {
+        assert recents_path() == "/custom/recents.txt"
+    }
+}

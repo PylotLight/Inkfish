@@ -1,0 +1,28 @@
+/// Terminal launch policy — design §5 L3 ("local terminal", "root trust and
+/// explicit PTY launch") and the Terminal/Dropfish section: a PTY spawns ONLY
+/// from an explicit New Terminal, in a trusted workspace. Pure policy plus the
+/// shell lookup; the PTY itself lives in `ui.terminal` (app side).
+namespace inkfish_core
+
+pub const TERM_FALLBACK_SHELL: str = "/bin/zsh"
+
+/// The user's shell: `$SHELL` when set and non-empty, else `/bin/zsh`.
+pub fn shell_program() -> str needs { std.sys.Env } {
+    let env = std.sys.Env.var("SHELL")
+    if env is .Some(v) {
+        let .Some(v2) = env else { return TERM_FALLBACK_SHELL }
+        if !v2.is_empty() { return v2 }
+    }
+    return TERM_FALLBACK_SHELL
+}
+
+/// May a PTY launch with this cwd? The cwd must sit under (or be) an explicitly
+/// trusted root — a folder the user opened. Standalone files (no workspace)
+/// never launch a terminal implicitly.
+pub fn term_launch_allowed(trusted_roots: Vec<str>, cwd: str) -> bool {
+    if cwd.is_empty() { return false }
+    for root in trusted_roots {
+        if path_is_under(cwd, root) { return true }
+    }
+    return false
+}

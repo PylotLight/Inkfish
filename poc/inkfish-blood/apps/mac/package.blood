@@ -7,6 +7,9 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "ui.doc", source: .Blood }
         Dep { name: "ui.authority", source: .Blood }
+        Dep { name: "ui.terminal", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "syntax", source: .Blood }
         Dep { name: "inkfish_core", source: .Path { path: "../../core" } }
         Dep { name: "fishkit_ui", source: .Path { path: "../../vendor/fishkit-ui" }, allow_ffi: true }
     ]

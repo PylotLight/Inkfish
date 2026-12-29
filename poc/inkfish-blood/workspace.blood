@@ -1,4 +1,14 @@
 Workspace {
     members: ["core", "vendor/fishkit-ui", "spike", "apps/mac"]
     toolchain: "0.0.26"
+    // L3: ui.terminal's transitive grants (printed by `blood pkg add`).
+    // One Grant per target; the direct Dep carries ui.terminal's own caps.
+    // `pty` is a DIRECT dep of inkfish_mac (its allow_ffi lives on the Dep
+    // edge), so it gets no grant here.
+    grants: [
+        Grant { via: ["ui.terminal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["ui.terminal", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["ui.terminal", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["ui.terminal", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }

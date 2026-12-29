@@ -1,0 +1,105 @@
+/// L3 code-projection tests: the extension → language map and the `syntax`
+/// lexer render (token tones, the byte-invariant, merging, edge shapes).
+namespace inkfish_core
+
+test "code_lang_for maps extensions to syntax languages" {
+    assert code_lang_for("/w/app.blood") == "blood"
+    assert code_lang_for("/w/main.rs") == "rust"
+    assert code_lang_for("/w/x.py") == "python"
+    assert code_lang_for("/w/x.ts") == "typescript"
+    assert code_lang_for("/w/x.sh") == "shell"
+    assert code_lang_for("/w/.env") == "config"
+    assert code_lang_for("/w/x.toml") == "config"
+    assert code_lang_for("/w/x.json") == "json"
+    assert code_lang_for("/w/x.sql") == "sql"
+    // Markdown and unknown text stay unstyled (body font, plain render).
+    assert code_lang_for("/w/notes.md") == "plain"
+    assert code_lang_for("/w/readme.txt") == "plain"
+    assert code_lang_for("/w/x.unknown") == "plain"
+    assert code_lang_for("") == "plain"
+}
+
+test "code_render tags blood tokens and keeps every byte" {
+    let text = "fn main() {\n    let x = \"hi\" // note\n}\n"
+    let lines = code_render(text, "blood")
+    assert lines.len() == 3u64
+    let saw_keyword = false
+    let saw_string = false
+    let saw_comment = false
+    for line in lines {
+        for seg in line.segs {
+            if seg.tone is .Keyword { saw_keyword = true }
+            if seg.tone is .StringLit { saw_string = true }
+            if seg.tone is .Comment { saw_comment = true }
+        }
+    }
+    assert saw_keyword
+    assert saw_string
+    assert saw_comment
+    // Byte invariant: every source byte lands in exactly one segment.
+    let src_lines = code_split_lines(text)
+    assert src_lines.len() == lines.len()
+    for i in 0..src_lines.len() {
+        assert code_line_len(lines[i]) == src_lines[i].len()
+    }
+}
+
+test "code_render tags rust tokens incrementally across lines" {
+    let text = "fn main() {\n    let v = vec![1, 2];\n}\n"
+    let lines = code_render(text, "rust")
+    assert lines.len() == 3u64
+    let saw_keyword = false
+    for line in lines {
+        for seg in line.segs {
+            if seg.tone is .Keyword { saw_keyword = true }
+        }
+    }
+    assert saw_keyword
+    let src_lines = code_split_lines(text)
+    for i in 0..src_lines.len() {
+        assert code_line_len(lines[i]) == src_lines[i].len()
+    }
+}
+
+test "code_render: plain text stays one merged plain segment; edges hold" {
+    let lines = code_render("aaaaaaaaaaaaaaaaaaaaaaaaaa\n", "plain")
+    assert lines.len() == 1u64
+    assert lines[0].segs.len() == 1u64
+    assert lines[0].segs[0].tone is .Plain
+    // Empty text → no lines; a trailing newline → no empty trailing line.
+    assert code_render("", "blood").len() == 0u64
+    let one = code_render("x\n", "blood")
+    assert one.len() == 1u64
+    assert code_line_len(one[0]) == 1u64
+}
+
+/// The Live preview re-renders the code projection every frame the active text
+/// changes, so the lexer must stay cheap. Same loose-budget shape as the L2
+/// md_render measurement (this machine, not donor numbers).
+test "code_render throughput on a 40 KB synthetic blood file (measured)" {
+    provide { std.sys.Clock.Live } {
+    let doc = std.text.with_capacity(64 * 1024)
+    let n = 0u64
+    while n < 1600u64 {
+        let k = n % 5u64
+        if k == 0u64 {
+            std.text.push(mut doc, "fn handler_${n}(ctx: Ctx) -> Result<u64, Err> {\n")
+        } else if k == 1u64 {
+            std.text.push(mut doc, "    let value = compute(${n}, \"label-${n}\") // note\n")
+        } else if k == 2u64 {
+            std.text.push(mut doc, "    if value > 0u64 { return .Ok(value) }\n")
+        } else if k == 3u64 {
+            std.text.push(mut doc, "    let mapped = ctx.map(value) ?? 0u64\n")
+        } else {
+            std.text.push(mut doc, "}\n\n")
+        }
+        n += 1u64
+    }
+    let timer = std.time.Timer.start()
+    let lines = code_render(doc, "blood")
+    let elapsed_ms = std.time.Timer.elapsed_ms(timer)
+    let _ = dbg("code_render: ${doc.len()} bytes -> ${lines.len()} lines in ${elapsed_ms} ms")
+    assert lines.len() > 1000u64
+    assert elapsed_ms < 250u64
+    }
+}
